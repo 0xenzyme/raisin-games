@@ -1,0 +1,38 @@
+module tetris_native_selftest;
+
+import ./tetris_core as core;
+
+@verify(checked)
+fn main() -> u64 effect(pure) {
+    // 1. all 7x4 rotations must be exactly 4 cells inside 4x4
+    for k in 0..7u64 {
+        for r in 0..4u64 {
+            let mut m: u64 = core::shape_mask(k, r);
+            let mut n: u64 = 0u64;
+            while m > 0u64 {
+                n = n +% (m & 1u64);
+                m = m >> 1u64;
+            }
+            if n != 4u64 { return 1u64; }
+            if (core::shape_mask(k, r) >> 16u64) != 0u64 { return 2u64; }
+        }
+    }
+    // 2. collision detects floor and walls
+    arena mem(4096u64) {
+        let board: MutSlice<u8> = mem.alloc_slice::<u8>(200u64);
+        for i in 0..200u64 { board[i] = 0u8; }
+        if !core::collides(board, 0u64, 0u64, 3i64, 19i64) { return 3u64; }
+        if core::collides(board, 0u64, 0u64, 3i64, 0i64) { return 4u64; }
+        if !core::collides(board, 0u64, 1u64, -3i64, 0i64) { return 5u64; }
+        // 3. lock + clear bottom row
+        for x in 0..10u64 {
+            if x != 4u64 && x != 5u64 { board[190u64 + x] = 1u8; }
+        }
+        let cleared: u64 = core::lock_piece(board, 1u64, 0u64, 4i64, 18i64);
+        if cleared != 1u64 { return 10u64; }
+        if board[194u64] != 2u8 || board[195u64] != 2u8 { return 11u64; }
+        if board[184u64] != 0u8 || board[185u64] != 0u8 { return 12u64; }
+        if board[190u64] != 0u8 || board[193u64] != 0u8 { return 13u64; }
+    }
+    return 0u64;
+}

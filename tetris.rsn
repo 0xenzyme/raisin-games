@@ -1,0 +1,330 @@
+// Raisin (.rsn) Tetris — feasibility demo for the Raisin v0.3 toolchain.
+//
+// Builds to a freestanding Linux x86-64 ELF (zero libc, direct syscalls).
+// Renders an ANSI terminal board and plays an auto-demo (autonomous falling,
+// random shifts/rotations, line clears). Timing is read from /proc/uptime,
+// because v0.3's `os::*` surface has no clock/read-stdin/ioctl builtins yet.
+//
+// Usage: raisin build tetris.rsn -o tetris --cpu scalar
+//        ./tetris [pieces=10] [tick_centiseconds=6]
+
+module raisin_tetris;
+
+import stdlib::os;
+import stdlib::str;
+import ./tetris_core as core;
+
+const COLS: u64 = 10u64;
+const ROWS: u64 = 20u64;
+const BOARD_LEN: u64 = 200u64;
+
+// ---------------------------------------------------------------- time via /proc/uptime
+
+@verify(checked)
+fn parse_uptime_cs(s: Slice<u8>) -> u64 effect(pure) {
+    let mut whole: u64 = 0u64;
+    let mut frac: u64 = 0u64;
+    let mut fd: u64 = 0u64;
+    let mut dot: bool = false;
+    for i in 0..s.len {
+        let c: u8 = s[i];
+        if c == b'.' {
+            dot = true;
+            continue;
+        }
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        let d: u64 = (c - b'0') as u64;
+        if !dot {
+            whole = whole *% 10u64 +% d;
+        } else {
+            if fd == 0u64 {
+                frac = d *% 10u64;
+                fd = 1u64;
+            } else {
+                if fd == 1u64 {
+                    frac = frac +% d;
+                    fd = 2u64;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    return whole *% 100u64 +% frac;
+}
+
+@verify(checked)
+fn uptime_cs(buf: inout MutSlice<u8>) -> u64 effect(io) {
+    let n: i64 = os::read_file("/proc/uptime", buf);
+    if n <= 0i64 {
+        return 0u64;
+    }
+    let s: Slice<u8> = buf[0..(n as u64)];
+    return parse_uptime_cs(s);
+}
+
+@verify(checked)
+fn wait_until(target: u64, tbuf: inout MutSlice<u8>) -> void effect(io) {
+    let mut spins: u64 = 0u64;
+    while uptime_cs(tbuf) < target {
+        spins = spins +% 1u64;
+        if spins > 10000000u64 {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- frame building
+
+// NOTE: v0.3's native backend does not write back `inout` scalar parameters
+// (MIR only emits InoutWriteBack for structs), so buffer cursor helpers pass
+// `pos` by value and return the updated cursor instead.
+@verify(checked)
+fn put_bytes(out: inout MutSlice<u8>, pos: u64, s: Slice<u8>) -> u64 effect(pure) {
+    let mut p: u64 = pos;
+    for i in 0..s.len {
+        out[p] = s[i];
+        p = p +% 1u64;
+    }
+    return p;
+}
+
+@verify(checked)
+fn put_u64(out: inout MutSlice<u8>, pos: u64, v: u64) -> u64 effect(pure) {
+    let mut p: u64 = pos;
+    if v == 0u64 {
+        out[p] = b'0';
+        return p +% 1u64;
+    }
+    let mut pw: u64 = 1u64;
+    let lim: u64 = v / 10u64;
+    while pw <= lim {
+        pw = pw *% 10u64;
+    }
+    let mut rem: u64 = v;
+    while pw > 0u64 {
+        let d: u64 = rem / pw;
+        out[p] = (b'0' as u64 +% d) as u8;
+        p = p +% 1u64;
+        rem = rem -% d *% pw;
+        pw = pw / 10u64;
+    }
+    return p;
+}
+
+@verify(checked)
+fn render(out: inout MutSlice<u8>, board: MutSlice<u8>, kind: u64, rot: u64,
+          cx: i64, cy: i64, score: u64, lines_done: u64, pieces: u64) -> u64 effect(pure) {
+    let mut pos: u64 = 0u64;
+    let mask: u64 = core::shape_mask(kind, rot);
+
+    pos = put_bytes(out, pos, "\x1b[H");
+    pos = put_bytes(out, pos, "RAISIN TETRIS  score=");
+    pos = put_u64(out, pos, score);
+    pos = put_bytes(out, pos, "  lines=");
+    pos = put_u64(out, pos, lines_done);
+    pos = put_bytes(out, pos, "  piece=");
+    pos = put_u64(out, pos, pieces);
+    pos = put_bytes(out, pos, "      \n");
+    pos = put_bytes(out, pos, "+--------------------+\n");
+
+    for y in 0..ROWS {
+        pos = put_bytes(out, pos, "|");
+        for x in 0..COLS {
+            let mut cell: u64 = 0u64;
+            let mut ckind: u64 = 0u64;
+            let bv: u8 = board[y * COLS + x];
+            if bv != 0u8 {
+                cell = 1u64;
+                ckind = bv as u64;
+            }
+            let dy: i64 = (y as i64) - cy;
+            let dx: i64 = (x as i64) - cx;
+            if dy >= 0i64 && dy < 4i64 && dx >= 0i64 && dx < 4i64 {
+                let bit: u64 = (dy as u64) * 4u64 + (dx as u64);
+                if ((mask >> bit) & 1u64) != 0u64 {
+                    cell = 1u64;
+                    ckind = kind +% 1u64;
+                }
+            }
+            if cell == 0u64 {
+                pos = put_bytes(out, pos, " .");
+            } else {
+                pos = put_bytes(out, pos, "\x1b[3");
+                pos = put_u64(out, pos, ckind);
+                pos = put_bytes(out, pos, "m[]\x1b[0m");
+            }
+        }
+        pos = put_bytes(out, pos, "|\n");
+    }
+    pos = put_bytes(out, pos, "+--------------------+\n");
+    return pos;
+}
+
+// ---------------------------------------------------------------- tests (RefEval)
+
+@test
+fn test_shape_masks_are_tetrominoes() -> u64 effect(pure) {
+    for k in 0..7u64 {
+        for r in 0..4u64 {
+            let mut m: u64 = core::shape_mask(k, r);
+            let mut n: u64 = 0u64;
+            while m > 0u64 {
+                n = n +% (m & 1u64);
+                m = m >> 1u64;
+            }
+            if n != 4u64 {
+                return 1u64;
+            }
+            if (core::shape_mask(k, r) >> 16u64) != 0u64 {
+                return 2u64;
+            }
+        }
+    }
+    return 0u64;
+}
+
+@test
+fn test_lock_and_clear_line() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let board: MutSlice<u8> = mem.alloc_slice::<u8>(BOARD_LEN);
+        for i in 0..BOARD_LEN {
+            board[i] = 0u8;
+        }
+        for x in 0..10u64 {
+            if x != 4u64 && x != 5u64 {
+                board[190u64 + x] = 1u8;
+            }
+        }
+        // O piece at cx=4, cy=18 occupies (18,4),(18,5),(19,4),(19,5) -> bottom row full
+        let cleared: u64 = core::lock_piece(board, 1u64, 0u64, 4i64, 18i64);
+        if cleared != 1u64 {
+            return 1u64;
+        }
+        // Row 18 (O top half) shifts down to row 19; row 18 becomes empty.
+        if board[194u64] != 2u8 || board[195u64] != 2u8 {
+            return 2u64;
+        }
+        if board[184u64] != 0u8 || board[185u64] != 0u8 {
+            return 3u64;
+        }
+        if board[190u64] != 0u8 || board[193u64] != 0u8 {
+            return 4u64;
+        }
+    }
+    return 0u64;
+}
+
+// ---------------------------------------------------------------- main
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    let mut max_pieces: u64 = 10u64;
+    let mut tick_cs: u64 = 6u64;
+    let mut seed: u64 = 0x9E3779B97F4A7C15u64;
+    let mut score: u64 = 0u64;
+    let mut lines_done: u64 = 0u64;
+    let mut pieces: u64 = 0u64;
+
+    arena mem(65536u64) {
+        let board: MutSlice<u8> = mem.alloc_slice::<u8>(BOARD_LEN);
+        let frame: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
+        let tbuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        for i in 0..BOARD_LEN {
+            board[i] = 0u8;
+        }
+
+        let ac: u64 = os::arg_count();
+        if ac > 1u64 {
+            let n1: i64 = os::arg_copy(1u64, abuf);
+            if n1 > 0i64 {
+                let s1: Slice<u8> = abuf[0..(n1 as u64)];
+                let p1: i64 = str::str_parse_u64(s1);
+                if p1 > 0i64 {
+                    max_pieces = p1 as u64;
+                }
+            }
+        }
+        if ac > 2u64 {
+            let n2: i64 = os::arg_copy(2u64, abuf);
+            if n2 > 0i64 {
+                let s2: Slice<u8> = abuf[0..(n2 as u64)];
+                let p2: i64 = str::str_parse_u64(s2);
+                if p2 > 0i64 {
+                    tick_cs = p2 as u64;
+                }
+            }
+        }
+
+        let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+        let mut next_cs: u64 = uptime_cs(tbuf);
+
+        while pieces < max_pieces {
+            seed = core::lcg(seed);
+            let kind: u64 = (seed >> 33u64) % 7u64;
+            let mut rot: u64 = (seed >> 45u64) % 4u64;
+            let off: i64 = (((seed >> 50u64) % 7u64) as i64) - 3i64;
+            let mut cx: i64 = 3i64 + off;
+            let mut cy: i64 = 0i64;
+
+            let mut falling: bool = true;
+            while falling {
+                let flen: u64 = render(frame, board, kind, rot, cx, cy, score, lines_done, pieces);
+                let out_slice: Slice<u8> = frame[0..flen];
+                let _w: i64 = os::stdout_write(out_slice);
+
+                next_cs = next_cs +% tick_cs;
+                let now: u64 = uptime_cs(tbuf);
+                if now > next_cs +% 20u64 {
+                    next_cs = now;
+                }
+                wait_until(next_cs, tbuf);
+
+                // Autonomous horizontal move / rotation for variety.
+                seed = core::lcg(seed);
+                let mv: u64 = (seed >> 40u64) % 12u64;
+                if mv < 3u64 {
+                    if !core::collides(board, kind, rot, cx - 1i64, cy) {
+                        cx = cx - 1i64;
+                    }
+                } else if mv < 6u64 {
+                    if !core::collides(board, kind, rot, cx + 1i64, cy) {
+                        cx = cx + 1i64;
+                    }
+                } else if mv == 11u64 {
+                    let nr: u64 = (rot +% 1u64) % 4u64;
+                    if !core::collides(board, kind, nr, cx, cy) {
+                        rot = nr;
+                    }
+                }
+
+                if core::collides(board, kind, rot, cx, cy + 1i64) {
+                    falling = false;
+                } else {
+                    cy = cy + 1i64;
+                }
+            }
+
+            let cleared: u64 = core::lock_piece(board, kind, rot, cx, cy);
+            if cleared > 0u64 {
+                lines_done = lines_done +% cleared;
+                score = score +% cleared *% (100u64 +% cleared *% 50u64);
+            }
+            score = score +% 10u64;
+            pieces = pieces +% 1u64;
+
+            // Render settled board (no active piece overlay).
+            let flen2: u64 = render(frame, board, kind, rot, cx, -100i64, score, lines_done, pieces);
+            let out_slice2: Slice<u8> = frame[0..flen2];
+            let _w2: i64 = os::stdout_write(out_slice2);
+            next_cs = next_cs +% tick_cs;
+            wait_until(next_cs, tbuf);
+        }
+
+        let _show: i64 = os::stdout_write("\x1b[?25h\n");
+    }
+    return 0u64;
+}
