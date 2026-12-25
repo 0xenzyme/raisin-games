@@ -1,0 +1,266 @@
+// Raisin (.rsn) Sokoban — playable terminal game.
+//
+// Usage:
+//   raisin build sokoban/sokoban.rsn -o /tmp/sokoban --cpu scalar
+//   scripts/play.sh /tmp/sokoban [progress-file]
+//
+// With a progress-file argument, the best move count of each solved level is kept
+// there, eight bytes per level.
+module raisin_sokoban;
+
+import stdlib::os;
+import stdlib::buf;
+import ./sokoban_core as core;
+import ../common/term as term;
+
+// Grids sized for the bundled levels, and the room a progress file may use.
+const GRID_CELLS: u64 = 768u64;
+const LEVEL_CAP: u64 = 64u64;
+const FILE_BYTES: u64 = LEVEL_CAP *% 8u64;
+
+@verify(checked)
+fn dir_for(key: u64, d: inout core::Dir) -> bool effect(pure) {
+    if key == term::KEY_UP { d = core::Dir::Up; return true; }
+    if key == term::KEY_DOWN { d = core::Dir::Down; return true; }
+    if key == term::KEY_LEFT { d = core::Dir::Left; return true; }
+    if key == term::KEY_RIGHT { d = core::Dir::Right; return true; }
+    return false;
+}
+
+// Best move count per level, 0 for a level that was not solved yet.
+@verify(checked)
+fn load_progress(path: Slice<u8>, file: MutSlice<u8>, best: inout MutSlice<u64>, levels: u64) -> void effect(io)
+    requires(file.len >= FILE_BYTES)
+    requires(best.len >= LEVEL_CAP)
+{
+    for i in 0..LEVEL_CAP {
+        best[i] = 0u64;
+    }
+    let n: i64 = os::read_file(path, file);
+    if n <= 0i64 {
+        return;
+    }
+    // A file from an older or newer level set is read as far as it goes.
+    let mut entries: u64 = (n as u64) / 8u64;
+    if entries > LEVEL_CAP {
+        entries = LEVEL_CAP;
+    }
+    let mut usable: u64 = levels;
+    if usable > entries {
+        usable = entries;
+    }
+    for i in 0..usable {
+        best[i] = mem::load_u64_le(file, i *% 8u64);
+    }
+}
+
+@verify(checked)
+fn save_progress(path: Slice<u8>, file: inout MutSlice<u8>, best: MutSlice<u64>, levels: u64) -> i64 effect(io)
+    requires(file.len >= FILE_BYTES)
+    requires(best.len >= LEVEL_CAP)
+{
+    let mut count: u64 = levels;
+    if count > LEVEL_CAP {
+        count = LEVEL_CAP;
+    }
+    for i in 0..count {
+        mem::store_u64_le(file, i *% 8u64, best[i]);
+    }
+    return os::write_file(path, file[0..(count *% 8u64)]);
+}
+
+@verify(checked)
+fn put_cell(out: inout MutSlice<u8>, pos: inout u64, color: Slice<u8>, c: u8) -> void effect(pure) {
+    // Two columns, in the level's own notation: a blank, the color, the sign, a reset.
+    out[pos] = b' ';
+    pos = pos +% 1u64;
+    term::put_bytes(out, pos, color);
+    out[pos] = c;
+    pos = pos +% 1u64;
+    term::put_bytes(out, pos, "\x1b[0m");
+}
+
+@verify(checked)
+fn draw(frame: inout MutSlice<u8>, lvl: core::Level, current: u64, count: u64, best: u64,
+        status: Slice<u8>) -> void effect(io) {
+    let mut pos: u64 = 0u64;
+    term::put_bytes(frame, pos, "\x1b[HRAISIN SOKOBAN  level ");
+    term::put_u64(frame, pos, current +% 1u64);
+    term::put_bytes(frame, pos, "/");
+    term::put_u64(frame, pos, count);
+    term::put_bytes(frame, pos, "  moves ");
+    term::put_u64(frame, pos, lvl.move_count());
+    term::put_bytes(frame, pos, "  pushes ");
+    term::put_u64(frame, pos, lvl.push_count());
+    term::put_bytes(frame, pos, "  best ");
+    if best > 0u64 {
+        term::put_u64(frame, pos, best);
+    } else {
+        term::put_bytes(frame, pos, "-");
+    }
+    term::put_bytes(frame, pos, "   \n");
+
+    let row: u64 = lvl.width() *% 2u64;
+    let mut r: u64 = 0u64;
+    term::put_bytes(frame, pos, "+");
+    while r < row +% 2u64 {
+        term::put_bytes(frame, pos, "-");
+        r = r +% 1u64;
+    }
+    term::put_bytes(frame, pos, "+\n");
+    for y in 0..lvl.height() {
+        term::put_bytes(frame, pos, "|");
+        for x in 0..lvl.width() {
+            if lvl.wall(x, y) {
+                put_cell(frame, pos, "\x1b[34m", b'#');
+            } else if lvl.player_x() == x && lvl.player_y() == y {
+                if lvl.goal(x, y) {
+                    put_cell(frame, pos, "\x1b[36m", b'+');
+                } else {
+                    put_cell(frame, pos, "\x1b[36m", b'@');
+                }
+            } else if lvl.has_box(x, y) {
+                if lvl.goal(x, y) {
+                    put_cell(frame, pos, "\x1b[32m", b'*');
+                } else {
+                    put_cell(frame, pos, "\x1b[33m", b'$');
+                }
+            } else if lvl.goal(x, y) {
+                put_cell(frame, pos, "\x1b[32m", b'.');
+            } else {
+                term::put_bytes(frame, pos, "  ");
+            }
+        }
+        term::put_bytes(frame, pos, "|\n");
+    }
+    term::put_bytes(frame, pos, "+");
+    r = 0u64;
+    while r < row +% 2u64 {
+        term::put_bytes(frame, pos, "-");
+        r = r +% 1u64;
+    }
+    term::put_bytes(frame, pos, "+\n");
+    term::put_bytes(frame, pos, status);
+    let flen: u64 = pos;
+    let _w: i64 = os::stdout_write(frame[0..flen]);
+}
+
+@verify(checked)
+fn status_for(lvl: core::Level) -> Slice<u8> effect(pure) {
+    if lvl.solved() {
+        return "SOLVED  n next  b back  r again  q quit\n";
+    }
+    if lvl.stuck() {
+        return "a box is stuck in a corner  u undo  r restart\n";
+    }
+    return "arrows or wasd push  u undo  r restart  n next level  b back  q quit\n";
+}
+
+@test
+fn test_dir_for_keys() -> u64 effect(pure) {
+    let mut d: core::Dir = core::Dir::Up;
+    if !dir_for(term::KEY_LEFT, d) { return 1u64; }
+    if d.dx() != -1i64 { return 2u64; }
+    if !dir_for(term::KEY_DOWN, d) { return 3u64; }
+    if d.dy() != 1i64 { return 4u64; }
+    if dir_for(term::KEY_UNDO, d) { return 5u64; }
+    if dir_for(term::KEY_NONE, d) { return 6u64; }
+    if core::Dir::from_code(core::Dir::Right.code()) != core::Dir::Right { return 7u64; }
+    return 0u64;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(65536u64) {
+        arena log(65536u64) {
+            let walls: MutSlice<u8> = mem.alloc_slice::<u8>(GRID_CELLS);
+            let goals: MutSlice<u8> = mem.alloc_slice::<u8>(GRID_CELLS);
+            let boxes: MutSlice<u8> = mem.alloc_slice::<u8>(GRID_CELLS);
+            let best: MutSlice<u64> = mem.alloc_slice::<u64>(LEVEL_CAP);
+            let file: MutSlice<u8> = mem.alloc_slice::<u8>(FILE_BYTES);
+            let fbuf: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+            let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+            let frame: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
+            let mut lvl: core::Level = core::Level::new(walls, goals, boxes);
+            let mut hist: ArenaBuf<u8> = buf_new::<u8>(log, 64u64);
+
+            let count: u64 = core::level_count(core::LEVELS);
+            let mut path_len: i64 = -1i64;
+            if os::arg_count() >= 2u64 {
+                path_len = os::arg_copy(1u64, fbuf);
+            }
+            // The condition is spelled out at both uses on purpose: a bool that is
+            // computed once and tested twice loses its value at O2 (raisin#19).
+            if path_len > 0i64 {
+                load_progress(fbuf[0..(path_len as u64)], file, best, count);
+            }
+
+            if term::raw_mode(true) != 0i64 {
+                let _e: i64 = os::stderr_write("sokoban: needs a terminal on stdin, e.g. scripts/play.sh /tmp/sokoban\n");
+                return 2u64;
+            }
+            let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+
+            let mut current: u64 = 0u64;
+            if !lvl.load(core::level_text(core::LEVELS, current)) {
+                let _e: i64 = os::stderr_write("sokoban: level text does not fit the grids\n");
+                return 1u64;
+            }
+
+            let mut quit: bool = false;
+            while !quit {
+                let solved: bool = lvl.solved();
+                // A slice that comes back from a call may alias `frame` as far as the
+                // checker knows.
+                let status: Slice<u8> = status_for(lvl);
+                disjoint_check(status, frame);
+                draw(frame, lvl, current, count, best[current], status);
+
+                let key: u64 = term::wait_key(kbuf);
+                let mut d: core::Dir = core::Dir::Up;
+                if key == term::KEY_QUIT {
+                    quit = true;
+                } else if key == term::KEY_NEXT {
+                    if current +% 1u64 < count {
+                        current = current +% 1u64;
+                        if !lvl.load(core::level_text(core::LEVELS, current)) {
+                            quit = true;
+                        }
+                        hist.len = 0u64;
+                    }
+                } else if key == term::KEY_PREV {
+                    if current > 0u64 {
+                        current = current -% 1u64;
+                        if !lvl.load(core::level_text(core::LEVELS, current)) {
+                            quit = true;
+                        }
+                        hist.len = 0u64;
+                    }
+                } else if key == term::KEY_RESTART {
+                    if !lvl.load(core::level_text(core::LEVELS, current)) {
+                        quit = true;
+                    }
+                    hist.len = 0u64;
+                } else if solved {
+                    // The level is done: only navigation, restart and quit do anything.
+                } else if key == term::KEY_UNDO {
+                    let _back: bool = lvl.undo(hist);
+                } else if dir_for(key, d) {
+                    if lvl.step(d, log, hist) {
+                        if lvl.solved() {
+                            if best[current] == 0u64 || lvl.move_count() < best[current] {
+                                best[current] = lvl.move_count();
+                                if path_len > 0i64 {
+                                    let _saved: i64 = save_progress(fbuf[0..(path_len as u64)], file, best, count);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _raw_off: i64 = term::raw_mode(false);
+            let _show: i64 = os::stdout_write("\x1b[?25h\n");
+        }
+    }
+    return 0u64;
+}

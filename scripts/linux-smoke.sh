@@ -13,7 +13,7 @@ raisin=${RAISIN:-$root/raisin/targets/x86_backend/raisin_x86/target/release/rais
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-for game in tetris snake g2048 minesweeper; do
+for game in tetris snake g2048 minesweeper sokoban; do
     "$raisin" build "$root/$game/$game.rsn" -o "$out/$game" --cpu scalar
 done
 
@@ -55,6 +55,7 @@ printf '' | ./snake > /dev/null 2>&1; check "snake refuses without a terminal" 2
 printf '' | ./g2048 > /dev/null 2>&1; check "2048 refuses without a terminal" 2 $?
 printf '' | ./minesweeper > /dev/null 2>&1; check "minesweeper refuses without a terminal" 2 $?
 ./minesweeper 4 4 20 > /dev/null 2>&1 < /dev/null; check "minesweeper rejects more mines than cells - 9" 2 $?
+printf '' | ./sokoban > /dev/null 2>&1; check "sokoban refuses without a terminal" 2 $?
 
 # With a terminal: keys move, pause and quit the games, which restore it on exit.
 play t '( sleep 1; printf "\033[D\033[C\033[A\033[B"; sleep 1; printf "p"; sleep 1; printf "p"; sleep 1; printf "q"; sleep 1 )' tetris
@@ -103,6 +104,46 @@ check "minesweeper win without a best time file, quit" 0 $?
 play ml '( sleep 0.5; printf " \033[A\033[A \033[D \033[D \033[B \033[B \033[Bf"; sleep 1; printf "rq"; sleep 0.5 )' minesweeper 4 4 5
 check "minesweeper forced loss, flag, restart, quit" 0 $?
 seen ml BOOM "minesweeper hit a mine (all keys of the burst were processed)"
+
+# Besides exit codes: the text a game showed, or the bytes of a progress file.
+expect() { # label expected actual
+    if [ "$2" = "$3" ]; then
+        echo "ok   $1"
+    else
+        echo "FAIL $1: got '$3', expected '$2'"
+        fail=1
+    fi
+}
+
+# The header of the last frame Sokoban drew.
+last_header() { # label
+    tr -d '\r' < "/tmp/$1.out" | grep -ao 'level [0-9]*/8  moves [0-9]*  pushes [0-9]*  best [-0-9]*' | tail -1
+}
+
+# Sokoban. The burst holds the shortest solution of each of the eight levels,
+# found with an independent solver and written in WASD, each followed by `n`.
+# The solved levels record 1 4 6 12 15 23 25 25 moves.
+play sok '( sleep 0.5; printf "snawddndwasawnssdwwawwaassnwsdwsaaawdddsdwnwaasasdwwddsaaddssawdwanwdwawasasaaawwdsasddawwdsnawdaasdsdsddwwaasawssaawdn"; sleep 1; printf "bbru"; sleep 0.5; printf "q"; sleep 0.5 )' sokoban /tmp/sok-progress
+check "sokoban eight levels solved, back, restart, undo, quit" 0 $?
+# Eight solved screens; the ninth is the last level staying solved through its `n`.
+expect "sokoban showed every level solved" 9 "$(tr -d '\r' < /tmp/sok.out | grep -c SOLVED)"
+expect "sokoban last frame is level 6, restarted" "level 6/8  moves 0  pushes 0  best 23" "$(last_header sok)"
+progress=$(od -An -tu8 /tmp/sok-progress 2>/dev/null)
+expect "sokoban progress file holds the eight best move counts" "1 4 6 12 15 23 25 25" "$(echo $progress)"
+
+play sok2 '( sleep 0.5; printf "nq"; sleep 0.5 )' sokoban /tmp/sok-progress
+check "sokoban shows the stored best of a level, quit" 0 $?
+seen sok2 "level 2/8  moves 0  pushes 0  best 4" "sokoban read the progress file"
+
+# Level 3: the box is pushed to the left wall and up into the corner above it.
+play sk '( sleep 0.5; printf "nndwaasaww"; sleep 0.6; printf "u"; sleep 0.5; printf "w"; sleep 0.4; printf "r"; sleep 0.5; printf "q"; sleep 0.5 )' sokoban
+check "sokoban stuck box, undo, redo, restart, quit" 0 $?
+expect "sokoban warned about the box in the corner twice" 2 "$(tr -d '\r' < /tmp/sk.out | grep -c 'stuck in a corner')"
+expect "sokoban last frame is level 3, restarted" "level 3/8  moves 0  pushes 0  best -" "$(last_header sk)"
+
+play sok3 '( sleep 0.5; printf "sq"; sleep 0.5 )' sokoban
+check "sokoban solves a level without a progress file, quit" 0 $?
+seen sok3 SOLVED "sokoban reached a solved screen without a progress file"
 
 exit $fail
 CONTAINER

@@ -1,0 +1,589 @@
+// Sokoban logic: loading a level from text, walking and pushing, undo, win detection.
+// Pure: no rendering, no input, no clock.
+module sokoban_core;
+
+import stdlib::buf;
+
+const MARK: u8 = 1u8;
+
+// A history byte keeps the direction in its low two bits; bit 2 is set when the move
+// pushed a box.
+const PUSHED: u8 = 4u8;
+
+// The most moves kept for undo. Older moves stay playable but cannot be taken back.
+const HISTORY_MAX: u64 = 8192u64;
+
+// Eight levels, easiest first, separated by a line holding only `;`. The level text uses
+// the usual notation: # wall, @ player, $ box, . goal, * box on a goal, + player on a goal.
+const LEVELS: Slice<u8> = "#######\n#     #\n#  @  #\n#  $  #\n#  .  #\n#     #\n#######\n;\n########\n#  #   #\n#  $ . #\n#  @#  #\n#  #   #\n########\n;\n#######\n#     #\n# .#  #\n#  $  #\n#  @  #\n#     #\n#######\n;\n########\n#      #\n# $  . #\n#   @  #\n# .  $ #\n#      #\n########\n;\n########\n#   ...#\n#  $$$ #\n#   @  #\n#      #\n########\n;\n########\n#      #\n# .**$@#\n#      #\n#####  #\n    ####\n;\n#########\n#   #   #\n# $ $ $ #\n#  ...  #\n#   # @ #\n#########\n;\n#######\n #     #\n # .$. #\n## $@$ #\n#  .$. #\n#      #\n########\n";
+
+enum Dir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Dir {
+    fn dx(self) -> i64 effect(pure) {
+        match self {
+            Dir::Left => { return -1i64; }
+            Dir::Right => { return 1i64; }
+            Dir::Up | Dir::Down => { return 0i64; }
+        }
+        return 0i64;
+    }
+
+    fn dy(self) -> i64 effect(pure) {
+        match self {
+            Dir::Up => { return -1i64; }
+            Dir::Down => { return 1i64; }
+            Dir::Left | Dir::Right => { return 0i64; }
+        }
+        return 0i64;
+    }
+
+    fn code(self) -> u64 effect(pure) {
+        match self {
+            Dir::Up => { return 0u64; }
+            Dir::Down => { return 1u64; }
+            Dir::Left => { return 2u64; }
+            Dir::Right => { return 3u64; }
+        }
+        return 0u64;
+    }
+
+    fn from_code(c: u64) -> Dir effect(pure) {
+        if c == 1u64 { return Dir::Down; }
+        if c == 2u64 { return Dir::Left; }
+        if c == 3u64 { return Dir::Right; }
+        return Dir::Up;
+    }
+
+    // Reads a move from a solution written with u, d, l and r.
+    fn from_char(c: u8, d: inout Dir) -> bool effect(pure) {
+        if c == b'u' { d = Dir::Up; return true; }
+        if c == b'd' { d = Dir::Down; return true; }
+        if c == b'l' { d = Dir::Left; return true; }
+        if c == b'r' { d = Dir::Right; return true; }
+        return false;
+    }
+}
+
+// Number of levels in a `;`-separated list.
+@verify(checked)
+fn level_count(src: Slice<u8>) -> u64 effect(pure) {
+    let mut n: u64 = 1u64;
+    for i in 0..src.len {
+        if src[i] == b';' {
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+// The n-th level of a `;`-separated list, without the separator line.
+@verify(checked)
+fn level_text(src: Slice<u8>, n: u64) -> Slice<u8> effect(pure) {
+    let mut start: u64 = 0u64;
+    let mut k: u64 = 0u64;
+    let mut i: u64 = 0u64;
+    while i < src.len {
+        if src[i] == b';' {
+            if k == n {
+                return src[start..i];
+            }
+            k = k +% 1u64;
+            start = i +% 2u64;
+        }
+        i = i +% 1u64;
+    }
+    return src[start..src.len];
+}
+
+struct Level {
+    walls: MutSlice<u8>,
+    goals: MutSlice<u8>,
+    boxes: MutSlice<u8>,
+    w: u64,
+    h: u64,
+    px: u64,
+    py: u64,
+    total: u64,
+    moves: u64,
+    pushes: u64,
+}
+
+impl Level {
+    // The three grids must be the same size and hold the largest level.
+    fn new(walls: MutSlice<u8>, goals: MutSlice<u8>, boxes: MutSlice<u8>) -> Level effect(pure) {
+        return Level {
+            walls: walls,
+            goals: goals,
+            boxes: boxes,
+            w: 0u64,
+            h: 0u64,
+            px: 0u64,
+            py: 0u64,
+            total: 0u64,
+            moves: 0u64,
+            pushes: 0u64,
+        };
+    }
+
+    fn width(self) -> u64 effect(pure) {
+        return self.w;
+    }
+
+    fn height(self) -> u64 effect(pure) {
+        return self.h;
+    }
+
+    fn player_x(self) -> u64 effect(pure) {
+        return self.px;
+    }
+
+    fn player_y(self) -> u64 effect(pure) {
+        return self.py;
+    }
+
+    fn move_count(self) -> u64 effect(pure) {
+        return self.moves;
+    }
+
+    fn push_count(self) -> u64 effect(pure) {
+        return self.pushes;
+    }
+
+    @verify(checked)
+    fn idx(self, x: u64, y: u64) -> u64 effect(pure) {
+        return y *% self.w +% x;
+    }
+
+    @verify(checked)
+    fn wall(self, x: u64, y: u64) -> bool effect(pure) {
+        return self.walls[self.idx(x, y)] == MARK;
+    }
+
+    @verify(checked)
+    fn goal(self, x: u64, y: u64) -> bool effect(pure) {
+        return self.goals[self.idx(x, y)] == MARK;
+    }
+
+    @verify(checked)
+    fn has_box(self, x: u64, y: u64) -> bool effect(pure) {
+        return self.boxes[self.idx(x, y)] == MARK;
+    }
+
+    // Loads level text and resets the counters. Returns false when the text is not a
+    // playable level (one player, as many boxes as goals) or does not fit the grids.
+    @verify(checked)
+    fn load(inout self, src: Slice<u8>) -> bool effect(pure) {
+        let mut w: u64 = 0u64;
+        let mut h: u64 = 0u64;
+        let mut line: u64 = 0u64;
+        for i in 0..src.len {
+            if src[i] == b'\n' {
+                h = h +% 1u64;
+                if line > w {
+                    w = line;
+                }
+                line = 0u64;
+            } else {
+                line = line +% 1u64;
+            }
+        }
+        if line > 0u64 {
+            h = h +% 1u64;
+            if line > w {
+                w = line;
+            }
+        }
+        if w == 0u64 || h == 0u64 || w *% h > self.walls.len {
+            return false;
+        }
+        self.w = w;
+        self.h = h;
+        for i in 0..(w *% h) {
+            self.walls[i] = 0u8;
+            self.goals[i] = 0u8;
+            self.boxes[i] = 0u8;
+        }
+
+        let mut players: u64 = 0u64;
+        let mut boxes: u64 = 0u64;
+        let mut goals: u64 = 0u64;
+        let mut x: u64 = 0u64;
+        let mut y: u64 = 0u64;
+        for i in 0..src.len {
+            let c: u8 = src[i];
+            if c == b'\n' {
+                y = y +% 1u64;
+                x = 0u64;
+                continue;
+            }
+            if y < h && x < w {
+                let j: u64 = self.idx(x, y);
+                if c == b'#' {
+                    self.walls[j] = MARK;
+                }
+                if c == b'.' || c == b'*' || c == b'+' {
+                    self.goals[j] = MARK;
+                    goals = goals +% 1u64;
+                }
+                if c == b'$' || c == b'*' {
+                    self.boxes[j] = MARK;
+                    boxes = boxes +% 1u64;
+                }
+                if c == b'@' || c == b'+' {
+                    players = players +% 1u64;
+                    self.px = x;
+                    self.py = y;
+                }
+            }
+            x = x +% 1u64;
+        }
+        self.total = boxes;
+        self.moves = 0u64;
+        self.pushes = 0u64;
+        return players == 1u64 && boxes > 0u64 && boxes == goals;
+    }
+
+    // One step in a direction: walk, or push the box in front. Returns false when the
+    // way is blocked, in which case nothing changes.
+    @verify(checked)
+    fn step(inout self, d: Dir, a: inout Arena, log: inout ArenaBuf<u8>) -> bool effect(pure) {
+        let nx: i64 = (self.px as i64) + d.dx();
+        let ny: i64 = (self.py as i64) + d.dy();
+        if nx < 0i64 || ny < 0i64 || nx >= (self.w as i64) || ny >= (self.h as i64) {
+            return false;
+        }
+        let tx: u64 = nx as u64;
+        let ty: u64 = ny as u64;
+        if self.wall(tx, ty) {
+            return false;
+        }
+        let mut pushed: bool = false;
+        if self.has_box(tx, ty) {
+            // `by` is a keyword, so the box's destination is called `past`.
+            let bx: i64 = nx + d.dx();
+            let past: i64 = ny + d.dy();
+            if bx < 0i64 || past < 0i64 || bx >= (self.w as i64) || past >= (self.h as i64) {
+                return false;
+            }
+            let ux: u64 = bx as u64;
+            let uy: u64 = past as u64;
+            if self.wall(ux, uy) || self.has_box(ux, uy) {
+                return false;
+            }
+            self.boxes[self.idx(ux, uy)] = MARK;
+            self.boxes[self.idx(tx, ty)] = 0u8;
+            pushed = true;
+            self.pushes = self.pushes +% 1u64;
+        }
+        self.px = tx;
+        self.py = ty;
+        self.moves = self.moves +% 1u64;
+        if log.len < HISTORY_MAX {
+            let mut keep: u8 = d.code() as u8;
+            if pushed {
+                keep = keep | PUSHED;
+            }
+            buf_push::<u8>(a, log, keep);
+        }
+        return true;
+    }
+
+    // Takes the last recorded move back. Returns false when there is none.
+    @verify(checked)
+    fn undo(inout self, log: inout ArenaBuf<u8>) -> bool effect(pure) {
+        if log.len == 0u64 {
+            return false;
+        }
+        log.len = log.len -% 1u64;
+        let keep: u8 = buf_get::<u8>(log, log.len);
+        let d: Dir = Dir::from_code((keep & 3u8) as u64);
+        // The player steps back onto the cell it came from.
+        self.px = ((self.px as i64) - d.dx()) as u64;
+        self.py = ((self.py as i64) - d.dy()) as u64;
+        if (keep & PUSHED) == PUSHED {
+            // The move took the box from the cell in front of the player to the cell
+            // beyond it; both moves are measured from where the player stands now.
+            let from_x: u64 = ((self.px as i64) + 2i64 * d.dx()) as u64;
+            let from_y: u64 = ((self.py as i64) + 2i64 * d.dy()) as u64;
+            let to_x: u64 = ((self.px as i64) + d.dx()) as u64;
+            let to_y: u64 = ((self.py as i64) + d.dy()) as u64;
+            self.boxes[self.idx(from_x, from_y)] = 0u8;
+            self.boxes[self.idx(to_x, to_y)] = MARK;
+            self.pushes = self.pushes -% 1u64;
+        }
+        self.moves = self.moves -% 1u64;
+        return true;
+    }
+
+    // Every box stands on a goal.
+    @verify(checked)
+    fn solved(self) -> bool effect(pure) {
+        let mut placed: u64 = 0u64;
+        for i in 0..(self.w *% self.h) {
+            if self.boxes[i] == MARK && self.goals[i] == MARK {
+                placed = placed +% 1u64;
+            }
+        }
+        return placed == self.total;
+    }
+
+    // A box that is not on a goal sits in a corner: it can never move again.
+    @verify(checked)
+    fn stuck(self) -> bool effect(pure) {
+        for y in 0..self.h {
+            for x in 0..self.w {
+                if self.has_box(x, y) && !self.goal(x, y) {
+                    let up: bool = y == 0u64 || self.wall(x, y -% 1u64);
+                    let down: bool = y +% 1u64 == self.h || self.wall(x, y +% 1u64);
+                    let left: bool = x == 0u64 || self.wall(x -% 1u64, y);
+                    let right: bool = x +% 1u64 == self.w || self.wall(x +% 1u64, y);
+                    if (up || down) && (left || right) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Plays a solution written with u, d, l and r. Returns false when a step is blocked
+    // or a character is not a move.
+    @verify(checked)
+    fn replay(inout self, a: inout Arena, log: inout ArenaBuf<u8>, solution: Slice<u8>) -> bool effect(pure) {
+        for i in 0..solution.len {
+            let mut d: Dir = Dir::Up;
+            if !Dir::from_char(solution[i], d) {
+                return false;
+            }
+            if !self.step(d, a, log) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // A small fingerprint of where the boxes are, for comparing two positions.
+    @verify(checked)
+    fn box_fingerprint(self) -> u64 effect(pure) {
+        let mut acc: u64 = 0u64;
+        for i in 0..(self.w *% self.h) {
+            if self.boxes[i] == MARK {
+                acc = acc *% 131u64 +% i +% 7u64;
+            }
+        }
+        return acc;
+    }
+}
+
+// A position after some moves, for the undo test.
+fn same_position(a: Level, b: Level) -> bool effect(pure) {
+    return a.player_x() == b.player_x() && a.player_y() == b.player_y()
+        && a.box_fingerprint() == b.box_fingerprint();
+}
+
+// The shortest solutions, found with an independent breadth-first solver, and their
+// move and push counts.
+fn answer(n: u64) -> Slice<u8> effect(pure) {
+    if n == 0u64 { return "d"; }
+    if n == 1u64 { return "lurr"; }
+    if n == 2u64 { return "ruldlu"; }
+    if n == 3u64 { return "ddruuluulldd"; }
+    if n == 4u64 { return "udrudlllurrrdru"; }
+    if n == 5u64 { return "ulldldruurrdllrrddlurul"; }
+    if n == 6u64 { return "urululdldllluurdldrrluurd"; }
+    return "lurlldrdrdrruulldluddllur";
+}
+
+fn answer_moves(n: u64) -> u64 effect(pure) {
+    if n == 0u64 { return 1u64; }
+    if n == 1u64 { return 4u64; }
+    if n == 2u64 { return 6u64; }
+    if n == 3u64 { return 12u64; }
+    if n == 4u64 { return 15u64; }
+    if n == 5u64 { return 23u64; }
+    if n == 6u64 { return 25u64; }
+    return 25u64;
+}
+
+fn answer_pushes(n: u64) -> u64 effect(pure) {
+    if n == 0u64 { return 1u64; }
+    if n == 1u64 { return 2u64; }
+    if n == 2u64 { return 2u64; }
+    if n == 3u64 { return 4u64; }
+    if n == 4u64 { return 6u64; }
+    if n == 5u64 { return 7u64; }
+    if n == 6u64 { return 7u64; }
+    return 8u64;
+}
+
+@test
+fn test_every_level_is_solved_by_its_reference_solution() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        arena log(65536u64) {
+            let walls: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let goals: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let boxes: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let mut lvl: Level = Level::new(walls, goals, boxes);
+            let mut hist: ArenaBuf<u8> = buf_new::<u8>(log, 64u64);
+            let count: u64 = level_count(LEVELS);
+            if count != 8u64 { return 1u64; }
+            for n in 0..count {
+                if !lvl.load(level_text(LEVELS, n)) { return 10u64 +% n; }
+                if lvl.solved() { return 20u64 +% n; }
+                if !lvl.replay(log, hist, answer(n)) { return 30u64 +% n; }
+                if !lvl.solved() { return 40u64 +% n; }
+                if lvl.move_count() != answer_moves(n) { return 50u64 +% n; }
+                if lvl.push_count() != answer_pushes(n) { return 60u64 +% n; }
+                hist.len = 0u64;
+            }
+        }
+    }
+    return 0u64;
+}
+
+@test
+fn test_load_reads_the_notation_and_rejects_bad_text() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        let walls: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+        let goals: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+        let boxes: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+        let mut lvl: Level = Level::new(walls, goals, boxes);
+        // * is a box on a goal and + the player on a goal.
+        if !lvl.load("######\n#+*$#\n######\n") { return 1u64; }
+        if lvl.width() != 6u64 || lvl.height() != 3u64 { return 2u64; }
+        if lvl.player_x() != 1u64 || lvl.player_y() != 1u64 { return 3u64; }
+        if !lvl.wall(0u64, 0u64) || !lvl.wall(5u64, 2u64) || lvl.wall(1u64, 1u64) { return 4u64; }
+        if !lvl.has_box(2u64, 1u64) || !lvl.goal(2u64, 1u64) || !lvl.goal(1u64, 1u64) { return 5u64; }
+        // The plain box is not on a goal yet, and a box never counts as a wall.
+        if !lvl.has_box(3u64, 1u64) || lvl.goal(3u64, 1u64) || lvl.wall(2u64, 1u64) { return 6u64; }
+        if lvl.solved() { return 13u64; }
+
+        // A text without a trailing newline still measures its last line.
+        if !lvl.load("#####\n#@$.#\n#####") { return 7u64; }
+        if lvl.width() != 5u64 || lvl.height() != 3u64 { return 8u64; }
+
+        // Two players, no boxes, and more boxes than goals are not levels.
+        if lvl.load("####\n#@@#\n####\n") { return 9u64; }
+        if lvl.load("####\n#$.#\n####\n") { return 10u64; }
+        if lvl.load("#####\n#$$.#\n#####\n") { return 11u64; }
+        // Larger than the grids.
+        let wide: Slice<u8> = "################################################################################################################################################################################################################################################################\n";
+        if lvl.load(wide) { return 12u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_steps_are_blocked_by_walls_boxes_and_the_edge() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        arena log(65536u64) {
+            let walls: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let goals: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let boxes: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let mut lvl: Level = Level::new(walls, goals, boxes);
+            let mut hist: ArenaBuf<u8> = buf_new::<u8>(log, 64u64);
+            if !lvl.load("#####\n#$@.#\n#####\n") { return 1u64; }
+            // Up and down are walls; left is a box that has no room to move.
+            if lvl.step(Dir::Up, log, hist) { return 2u64; }
+            if lvl.step(Dir::Down, log, hist) { return 3u64; }
+            if lvl.step(Dir::Left, log, hist) { return 4u64; }
+            if lvl.move_count() != 0u64 || lvl.push_count() != 0u64 { return 5u64; }
+            if lvl.player_x() != 2u64 || hist.len != 0u64 { return 6u64; }
+            // Walking does not push.
+            if !lvl.step(Dir::Right, log, hist) { return 7u64; }
+            if lvl.player_x() != 3u64 || lvl.push_count() != 1u64 -% 1u64 { return 8u64; }
+            if lvl.solved() { return 9u64; }
+            // The edge of the text blocks like a wall: floor cells end at x = 3.
+            if lvl.step(Dir::Right, log, hist) { return 10u64; }
+        }
+    }
+    return 0u64;
+}
+
+@test
+fn test_undo_takes_back_both_walking_and_pushing() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        arena log(65536u64) {
+            let walls: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let goals: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let boxes: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let mut lvl: Level = Level::new(walls, goals, boxes);
+            let mut hist: ArenaBuf<u8> = buf_new::<u8>(log, 4u64);
+            if !lvl.load(level_text(LEVELS, 3u64)) { return 1u64; }
+            let start_x: u64 = lvl.player_x();
+            let start_y: u64 = lvl.player_y();
+            let start_boxes: u64 = lvl.box_fingerprint();
+
+            // Play half of the reference solution, remember the position, play the rest.
+            let full: Slice<u8> = answer(3u64);
+            if full.len != 12u64 { return 2u64; }
+            if !lvl.replay(log, hist, full[0..6]) { return 3u64; }
+            let mid_x: u64 = lvl.player_x();
+            let mid_y: u64 = lvl.player_y();
+            let mid_boxes: u64 = lvl.box_fingerprint();
+            let mid_pushes: u64 = lvl.push_count();
+            // A literal upper bound: the prover cannot show `full[6..]` is in range (raisin#20).
+            if !lvl.replay(log, hist, full[6..12u64]) { return 4u64; }
+            if !lvl.solved() { return 5u64; }
+            if hist.len != answer_moves(3u64) { return 5u64; }
+
+            // Six undos land exactly on the remembered position.
+            let mut i: u64 = 0u64;
+            while i < 6u64 {
+                if !lvl.undo(hist) { return 6u64; }
+                i = i +% 1u64;
+            }
+            if lvl.player_x() != mid_x || lvl.player_y() != mid_y { return 7u64; }
+            if lvl.box_fingerprint() != mid_boxes { return 8u64; }
+            if lvl.push_count() != mid_pushes { return 9u64; }
+            if lvl.solved() { return 10u64; }
+
+            // The rest leads back to the start, and then there is nothing to undo.
+            while hist.len > 0u64 {
+                if !lvl.undo(hist) { return 11u64; }
+            }
+            if lvl.player_x() != start_x || lvl.player_y() != start_y { return 12u64; }
+            if lvl.box_fingerprint() != start_boxes { return 13u64; }
+            if lvl.move_count() != 0u64 || lvl.push_count() != 0u64 { return 14u64; }
+            if lvl.undo(hist) { return 15u64; }
+
+            // The same solution still solves it a second time.
+            if !lvl.replay(log, hist, full) { return 16u64; }
+            if !lvl.solved() { return 17u64; }
+        }
+    }
+    return 0u64;
+}
+
+@test
+fn test_a_box_in_a_corner_is_stuck() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        arena log(65536u64) {
+            let walls: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let goals: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let boxes: MutSlice<u8> = mem.alloc_slice::<u8>(768u64);
+            let mut lvl: Level = Level::new(walls, goals, boxes);
+            let mut hist: ArenaBuf<u8> = buf_new::<u8>(log, 64u64);
+            if !lvl.load("#######\n#     #\n#  @  #\n#  $  #\n#     #\n#  .  #\n#######\n") { return 1u64; }
+            if lvl.stuck() { return 2u64; }
+            // Push the box down twice: it stays in the open column.
+            if !lvl.replay(log, hist, "dd") { return 3u64; }
+            if lvl.stuck() { return 4u64; }
+            // Walk below it and push it right into the corner.
+            if !lvl.replay(log, hist, "ldrr") { return 5u64; }
+            if !lvl.has_box(5u64, 5u64) { return 6u64; }
+            if !lvl.stuck() { return 7u64; }
+            if lvl.solved() { return 8u64; }
+            // Undo the last push and it is free again.
+            if !lvl.undo(hist) { return 9u64; }
+            if lvl.stuck() { return 10u64; }
+        }
+    }
+    return 0u64;
+}
