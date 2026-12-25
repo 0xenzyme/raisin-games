@@ -4,7 +4,15 @@
 
 ## 仍开放
 
-目前没有。
+| Issue | 现象 | 游戏侧现状 |
+| --- | --- | --- |
+| [#10](https://github.com/weiyangzen/raisin/issues/10) | 没有 `main` 时 `raisin build` 和 `raisin check` 仍然成功，生成的 ELF 会调用排在最前的函数 | 只有 `@test` 的模块不要拿去 build；可玩主路径靠 `scripts/linux-smoke.sh` 核对产物 |
+| [#11](https://github.com/weiyangzen/raisin/issues/11) | `requires(...)` 里的常量表达式（`COLS * ROWS`、`2u64 * CELLS`）被证明器静默忽略，写成单个常量名或字面量才生效 | core 模块用 `@verify(checked)`；要写 `requires` 时先把表达式定义成一个 `const` |
+| [#12](https://github.com/weiyangzen/raisin/issues/12) | `strict` 模式证不了运行时宽度的二维下标 `t[y * cols + x]` | 棋盘类代码用 `@verify(checked)` |
+| [#13](https://github.com/weiyangzen/raisin/issues/13) | `--cache-dir` 的缓存 key 不含编译器版本，升级编译器后会返回旧编译器的产物 | 不使用 `--cache-dir` |
+| [#14](https://github.com/weiyangzen/raisin/issues/14) | `&&`、`||` 不短路，`i < n && a[i] == x` 右边的读取照样执行，越界即 trap | 守卫用嵌套 `if`，不把切片读取放在 `&&`、`||` 右侧 |
+| [#15](https://github.com/weiyangzen/raisin/issues/15) | `raisin test` 不说测试为什么 trap，编译错误只打印 Debug 结构 | 测试 trap 时用 `raisin run <file> --ref` 跑同样的调用拿原因 |
+| [#16](https://github.com/weiyangzen/raisin/issues/16) | `ensures(...)` 调用方用不上；返回常量时自己也证不过 | 需要的事实（如 `RingBuf::new` 的 `cap > 0`）在调用处用显式检查重述 |
 
 ## 已解决
 
@@ -22,7 +30,8 @@
 
 - `os::stdin_raw` 只关了 ICANON 和 ECHO，ISIG 还开着。Ctrl-C 杀掉游戏后终端仍是 raw，所以 `scripts/play.sh` 保留恢复终端的 trap。
 - stdin 不是终端时 `os::stdin_raw(true)` 返回 `-25`（ENOTTY）。游戏要检查返回值并退出；否则 `os::stdin_read_timeout` 会立即返回 0，主循环空转。
-- 方向键是 `ESC [ X` 三个字节，`read_key` 在只读到 ESC 时会再等一小会儿，避免把方向键误判成退出。
+- 方向键是 `ESC [ X` 三个字节。`read_key` 每次只取一个字节，在只读到 ESC 时会再等一小会儿：连发的按键逐个解码，单独的 ESC 才是退出。
+- 函数返回的 `Slice<u8>` 和 `inout` 切片一起传参前要 `disjoint_check(a, b);`，直接写字面量则不用。
 
 ## 提 issue 时写清
 
