@@ -11,6 +11,7 @@
 | Raisin Tetris | [`tetris/`](tetris/) | 可玩的终端俄罗斯方块，也可自动演示 |
 | Raisin Snake | [`snake/`](snake/) | 可玩的终端贪吃蛇 |
 | Raisin 2048 | [`g2048/`](g2048/) | 可玩的终端 2048 |
+| Raisin Minesweeper | [`minesweeper/`](minesweeper/) | 可玩的终端扫雷，可记录最佳用时 |
 
 游戏自己会把终端切到 raw 模式；用 [`scripts/play.sh`](scripts/play.sh) 启动，游戏被打断时它会恢复终端。
 

@@ -3,6 +3,9 @@
 #
 # Needs Docker with x86-64 emulation (Docker Desktop on Apple Silicon has it) and
 # network access, to install `script` inside the container.
+#
+# Keys are fed in bursts, in single writes, so every key of a burst has to survive
+# the game's input handling.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -10,7 +13,7 @@ raisin=${RAISIN:-$root/raisin/targets/x86_backend/raisin_x86/target/release/rais
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-for game in tetris snake g2048; do
+for game in tetris snake g2048 minesweeper; do
     "$raisin" build "$root/$game/$game.rsn" -o "$out/$game" --cpu scalar
 done
 
@@ -29,6 +32,15 @@ check() { # label expected actual
     fi
 }
 
+seen() { # label text
+    if grep -q "$2" "/tmp/$1.out"; then
+        echo "ok   $3"
+    else
+        echo "FAIL $3"
+        fail=1
+    fi
+}
+
 play() { # label keys-and-waits [game args...]
     label=$1
     keys=$2
@@ -41,33 +53,43 @@ play() { # label keys-and-waits [game args...]
 printf '' | ./tetris > /dev/null 2>&1; check "tetris refuses without a terminal" 2 $?
 printf '' | ./snake > /dev/null 2>&1; check "snake refuses without a terminal" 2 $?
 printf '' | ./g2048 > /dev/null 2>&1; check "2048 refuses without a terminal" 2 $?
+printf '' | ./minesweeper > /dev/null 2>&1; check "minesweeper refuses without a terminal" 2 $?
+./minesweeper 4 4 20 > /dev/null 2>&1 < /dev/null; check "minesweeper rejects more mines than cells - 9" 2 $?
 
 # With a terminal: keys move, pause and quit the games, which restore it on exit.
 play t '( sleep 1; printf "\033[D\033[C\033[A\033[B"; sleep 1; printf "p"; sleep 1; printf "p"; sleep 1; printf "q"; sleep 1 )' tetris
 check "tetris arrows, pause, resume, quit" 0 $?
-if grep -q PAUSED /tmp/t.out; then
-    echo "ok   tetris reached the pause screen"
-else
-    echo "FAIL tetris never paused (arrow keys misread as quit?)"
-    fail=1
-fi
+seen t PAUSED "tetris reached the pause screen"
 
 play d '( sleep 2; printf "q"; sleep 1 )' tetris demo 2000 100
 check "tetris demo stops on q" 0 $?
 
-play s '( sleep 0.2; printf "p"; sleep 0.6; printf "p\033[A"; sleep 3; printf "r"; sleep 1; printf "q"; sleep 1 )' snake
-check "snake pause, resume, arrow, restart, quit" 0 $?
-for screen in PAUSED "GAME OVER"; do
-    if grep -q "$screen" /tmp/s.out; then
-        echo "ok   snake reached the $screen screen"
-    else
-        echo "FAIL snake never reached the $screen screen"
-        fail=1
-    fi
-done
+play s '( sleep 0.2; printf "p"; sleep 0.6; printf "p"; sleep 2.5; printf "r"; sleep 1; printf "q"; sleep 1 )' snake
+check "snake pause, resume, game over, restart, quit" 0 $?
+seen s PAUSED "snake reached the pause screen"
+seen s "GAME OVER" "snake reached game over"
 
 play g '( sleep 0.5; printf "aswd"; sleep 0.5; printf "r"; sleep 0.5; printf "\033[B\033[Aq"; sleep 1 )' g2048
 check "2048 slide, restart, quit" 0 $?
+
+# Minesweeper, 4x4. The 3x3 block around the first click stays free of mines.
+# With 7 mines that block is every safe cell: one click wins. With 5 mines the
+# seven cells around it hold 5 mines and 2 safe cells: revealing all of them in
+# one burst has to end in a loss, which only happens if every key of the burst counts.
+printf 12345 > /tmp/best
+play mw '( sleep 0.5; printf " "; sleep 0.5; printf "q"; sleep 0.5 )' minesweeper 4 4 7 /tmp/best
+check "minesweeper forced win, quit" 0 $?
+seen mw WON "minesweeper reached the win screen"
+if [ "$(cat /tmp/best)" != 12345 ] && grep -q '^[0-9]*$' /tmp/best; then
+    echo "ok   minesweeper stored the new best time ($(cat /tmp/best) ms)"
+else
+    echo "FAIL minesweeper best time file still reads $(cat /tmp/best)"
+    fail=1
+fi
+
+play ml '( sleep 0.5; printf " \033[A\033[A \033[D \033[D \033[B \033[B \033[Bf"; sleep 1; printf "rq"; sleep 0.5 )' minesweeper 4 4 5
+check "minesweeper forced loss, flag, restart, quit" 0 $?
+seen ml BOOM "minesweeper hit a mine (all keys of the burst were processed)"
 
 exit $fail
 CONTAINER

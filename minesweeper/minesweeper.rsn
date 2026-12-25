@@ -1,0 +1,396 @@
+// Raisin (.rsn) Minesweeper — playable terminal game.
+//
+// Usage:
+//   raisin build minesweeper/minesweeper.rsn -o /tmp/minesweeper --cpu scalar
+//   scripts/play.sh /tmp/minesweeper [cols=16] [rows=12] [mines] [best-time-file]
+//
+// With a best-time-file argument, the fastest win is kept there as milliseconds in
+// decimal text.
+module raisin_minesweeper;
+
+import stdlib::os;
+import stdlib::str;
+import stdlib::option;
+import stdlib::result;
+import stdlib::ringbuf;
+import ./mines_core as core;
+import ../common/term as term;
+
+const MIN_SIDE: u64 = 4u64;
+const MAX_COLS: u64 = 40u64;
+const MAX_ROWS: u64 = 30u64;
+
+// Why a best time could not be loaded.
+const BEST_UNREADABLE: u64 = 1u64;
+const BEST_UNPARSABLE: u64 = 2u64;
+
+// What a key press asks for.
+enum Action {
+    Move(i64, i64),
+    Reveal,
+    Flag,
+    Restart,
+    Quit,
+    Nothing,
+}
+
+@verify(checked)
+fn clamp(v: u64, lo: u64, hi: u64) -> u64 effect(pure) {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+@verify(checked)
+fn action_for(key: u64) -> Action effect(pure) {
+    if key == term::KEY_LEFT { return Action::Move(-1i64, 0i64); }
+    if key == term::KEY_RIGHT { return Action::Move(1i64, 0i64); }
+    if key == term::KEY_UP { return Action::Move(0i64, -1i64); }
+    if key == term::KEY_DOWN { return Action::Move(0i64, 1i64); }
+    if key == term::KEY_DROP { return Action::Reveal; }
+    if key == term::KEY_CONFIRM { return Action::Reveal; }
+    if key == term::KEY_FLAG { return Action::Flag; }
+    if key == term::KEY_RESTART { return Action::Restart; }
+    if key == term::KEY_QUIT { return Action::Quit; }
+    return Action::Nothing;
+}
+
+// A positive decimal command line argument; None when it is absent or malformed.
+@verify(checked)
+fn arg_u64(idx: u64, abuf: inout MutSlice<u8>) -> Option<u64> effect(io) {
+    if os::arg_count() <= idx {
+        return Option::<u64>::None;
+    }
+    let n: i64 = os::arg_copy(idx, abuf);
+    if n <= 0i64 {
+        return Option::<u64>::None;
+    }
+    let v: i64 = str::str_parse_u64(abuf[0..(n as u64)]);
+    if v <= 0i64 {
+        return Option::<u64>::None;
+    }
+    return Option::<u64>::Some(v as u64);
+}
+
+@verify(checked)
+fn load_best(path: Slice<u8>, buf: inout MutSlice<u8>) -> Result<u64, u64> effect(io)
+    requires(buf.len >= 24)
+{
+    let n: i64 = os::read_file(path, buf);
+    if n <= 0i64 {
+        return Result::<u64, u64>::Err(BEST_UNREADABLE);
+    }
+    let v: i64 = str::str_parse_u64(buf[0..(n as u64)]);
+    if v <= 0i64 {
+        return Result::<u64, u64>::Err(BEST_UNPARSABLE);
+    }
+    return Result::<u64, u64>::Ok(v as u64);
+}
+
+@verify(checked)
+fn save_best(path: Slice<u8>, ms: u64, buf: inout MutSlice<u8>) -> i64 effect(io)
+    requires(buf.len >= 24)
+{
+    let n: u64 = str::str_fmt_u64(ms, buf);
+    return os::write_file(path, buf[0..n]);
+}
+
+@verify(checked)
+fn number_color(n: u8) -> Slice<u8> effect(pure) {
+    if n == 1u8 { return "\x1b[34m"; }
+    if n == 2u8 { return "\x1b[32m"; }
+    if n == 3u8 { return "\x1b[31m"; }
+    if n == 4u8 { return "\x1b[35m"; }
+    if n == 5u8 { return "\x1b[33m"; }
+    if n == 6u8 { return "\x1b[36m"; }
+    if n == 7u8 { return "\x1b[37m"; }
+    return "\x1b[91m";
+}
+
+// One cell is two columns; the cursor cell is drawn in reverse video.
+@verify(checked)
+fn put_cell(out: inout MutSlice<u8>, pos: inout u64, here: bool, color: Slice<u8>,
+            a: u8, b: u8) -> void effect(pure) {
+    if here {
+        term::put_bytes(out, pos, "\x1b[7m");
+    }
+    term::put_bytes(out, pos, color);
+    out[pos] = a;
+    pos = pos +% 1u64;
+    out[pos] = b;
+    pos = pos +% 1u64;
+    if here || color.len > 0u64 {
+        term::put_bytes(out, pos, "\x1b[0m");
+    }
+}
+
+@verify(checked)
+fn render_cells(out: inout MutSlice<u8>, pos: inout u64, b: core::Board, cx: u64, cy: u64,
+                show_mines: bool, boom_x: u64, boom_y: u64) -> void effect(pure) {
+    for y in 0..b.height() {
+        term::put_bytes(out, pos, "|");
+        for x in 0..b.width() {
+            let here: bool = x == cx && y == cy;
+            if b.opened(x, y) {
+                if b.mine_at(x, y) {
+                    if x == boom_x && y == boom_y {
+                        put_cell(out, pos, here, "\x1b[41m", b'X', b' ');
+                    } else {
+                        put_cell(out, pos, here, "\x1b[31m", b'*', b' ');
+                    }
+                } else {
+                    let n: u8 = b.number(x, y);
+                    if n == 0u8 {
+                        put_cell(out, pos, here, "", b' ', b' ');
+                    } else {
+                        let color: Slice<u8> = number_color(n);
+                        // A slice that comes back from a call may alias `out` as far as the
+                        // checker knows.
+                        disjoint_check(color, out);
+                        put_cell(out, pos, here, color, b' ', ((b'0' as u64) + (n as u64)) as u8);
+                    }
+                }
+            } else if b.flagged(x, y) {
+                // After a loss, a flag that sat on a safe cell is called out.
+                if show_mines && !b.mine_at(x, y) {
+                    put_cell(out, pos, here, "\x1b[33m", b'!', b' ');
+                } else {
+                    put_cell(out, pos, here, "\x1b[33m", b'F', b' ');
+                }
+            } else if show_mines && b.mine_at(x, y) {
+                put_cell(out, pos, here, "\x1b[31m", b'*', b' ');
+            } else {
+                put_cell(out, pos, here, "", b'.', b' ');
+            }
+        }
+        term::put_bytes(out, pos, "|\n");
+    }
+}
+
+@verify(checked)
+fn draw(frame: inout MutSlice<u8>, b: core::Board, cx: u64, cy: u64, show_mines: bool,
+        boom_x: u64, boom_y: u64, mines_left: u64, elapsed_ms: u64, best_ms: u64,
+        status: Slice<u8>) -> void effect(io) {
+    let mut pos: u64 = 0u64;
+    term::put_bytes(frame, pos, "\x1b[HRAISIN MINESWEEPER  mines=");
+    term::put_u64(frame, pos, mines_left);
+    term::put_bytes(frame, pos, "  flags=");
+    term::put_u64(frame, pos, b.flag_count());
+    term::put_bytes(frame, pos, "  time=");
+    term::put_u64(frame, pos, elapsed_ms / 1000u64);
+    term::put_bytes(frame, pos, "s  best=");
+    if best_ms > 0u64 {
+        term::put_u64(frame, pos, best_ms / 1000u64);
+        term::put_bytes(frame, pos, "s");
+    } else {
+        term::put_bytes(frame, pos, "-");
+    }
+    term::put_bytes(frame, pos, "      \n+");
+    for _x in 0..(b.width() *% 2u64) {
+        term::put_bytes(frame, pos, "-");
+    }
+    term::put_bytes(frame, pos, "+\n");
+    render_cells(frame, pos, b, cx, cy, show_mines, boom_x, boom_y);
+    term::put_bytes(frame, pos, "+");
+    for _y in 0..(b.width() *% 2u64) {
+        term::put_bytes(frame, pos, "-");
+    }
+    term::put_bytes(frame, pos, "+\n");
+    term::put_bytes(frame, pos, status);
+    let flen: u64 = pos;
+    let _w: i64 = os::stdout_write(frame[0..flen]);
+}
+
+@test
+fn test_action_for_keys() -> u64 effect(pure) {
+    match action_for(term::KEY_UP) {
+        Action::Move(dx, dy) => {
+            if dx != 0i64 || dy != -1i64 { return 1u64; }
+        }
+        _ => { return 2u64; }
+    }
+    match action_for(term::KEY_RIGHT) {
+        Action::Move(dx, dy) => {
+            if dx != 1i64 || dy != 0i64 { return 3u64; }
+        }
+        _ => { return 4u64; }
+    }
+    if action_for(term::KEY_DROP) != Action::Reveal { return 5u64; }
+    if action_for(term::KEY_CONFIRM) != Action::Reveal { return 6u64; }
+    if action_for(term::KEY_FLAG) != Action::Flag { return 7u64; }
+    if action_for(term::KEY_RESTART) != Action::Restart { return 8u64; }
+    if action_for(term::KEY_QUIT) != Action::Quit { return 9u64; }
+    if action_for(term::KEY_NONE) != Action::Nothing { return 10u64; }
+    if action_for(term::KEY_PAUSE) != Action::Nothing { return 11u64; }
+    return 0u64;
+}
+
+@test
+fn test_clamp() -> u64 effect(pure) {
+    if clamp(0u64, 4u64, 40u64) != 4u64 { return 1u64; }
+    if clamp(99u64, 4u64, 40u64) != 40u64 { return 2u64; }
+    if clamp(17u64, 4u64, 40u64) != 17u64 { return 3u64; }
+    return 0u64;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(65536u64) {
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let fbuf: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let iobuf: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+
+        let cols: u64 = clamp(arg_u64(1u64, abuf).unwrap_or(16u64), MIN_SIDE, MAX_COLS);
+        let rows: u64 = clamp(arg_u64(2u64, abuf).unwrap_or(12u64), MIN_SIDE, MAX_ROWS);
+        let cells: u64 = cols *% rows;
+        // Checked on the product, not on cols and rows: the prover cannot see clamp's
+        // result range (raisin#16) and does not infer "positive times positive" either
+        // (raisin#12). The queue below needs a positive capacity.
+        if cells < MIN_SIDE *% MIN_SIDE {
+            return 2u64;
+        }
+        // The 3x3 block around the first click stays free, so it needs fewer than cells - 9.
+        let wanted: u64 = arg_u64(3u64, abuf).unwrap_or(cells / 5u64);
+        if wanted == 0u64 || wanted > cells -% 9u64 {
+            let _e: i64 = os::stderr_write("minesweeper: mines must be between 1 and cells - 9\n");
+            return 2u64;
+        }
+
+        let mines: MutSlice<u8> = mem.alloc_slice::<u8>(cells);
+        let open: MutSlice<u8> = mem.alloc_slice::<u8>(cells);
+        let flags: MutSlice<u8> = mem.alloc_slice::<u8>(cells);
+        let nums: MutSlice<u8> = mem.alloc_slice::<u8>(cells);
+        let pool: MutSlice<u32> = mem.alloc_slice::<u32>(cells);
+        let frame: MutSlice<u8> = mem.alloc_slice::<u8>(32768u64);
+        let mut b: core::Board = core::Board::new(mines, open, flags, nums, cols, rows);
+        let mut queue: RingBuf<u64> = RingBuf::<u64>::new(mem, cells);
+
+        let mut path_len: i64 = -1i64;
+        if os::arg_count() >= 5u64 {
+            path_len = os::arg_copy(4u64, fbuf);
+        }
+        let has_file: bool = path_len > 0i64;
+        let mut best_ms: u64 = 0u64;
+        if has_file {
+            let loaded: Result<u64, u64> = load_best(fbuf[0..(path_len as u64)], iobuf);
+            if loaded.is_ok() {
+                best_ms = loaded.unwrap_or(0u64);
+            }
+        }
+
+        if term::raw_mode(true) != 0i64 {
+            let _e: i64 = os::stderr_write("minesweeper: needs a terminal on stdin, e.g. scripts/play.sh /tmp/minesweeper\n");
+            return 2u64;
+        }
+        let mut rng: u64 = term::random_seed(rnd);
+        let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+
+        let mut quit: bool = false;
+        while !quit {
+            b.reset();
+            let mut started: bool = false;
+            let mut start_ms: u64 = 0u64;
+            let mut over: bool = false;
+            let mut won: bool = false;
+            let mut restart: bool = false;
+            let mut boom_x: u64 = 0u64;
+            let mut boom_y: u64 = 0u64;
+            let mut cx: u64 = cols / 2u64;
+            let mut cy: u64 = rows / 2u64;
+
+            while !over && !quit && !restart {
+                let mut shown_ms: u64 = 0u64;
+                if started {
+                    shown_ms = term::now_ms() -% start_ms;
+                }
+                let left: u64 = wanted -% b.flag_count();
+                draw(frame, b, cx, cy, false, boom_x, boom_y, left, shown_ms, best_ms,
+                     "arrows move  space reveal  f flag  r restart  q quit\n");
+
+                let act: Action = action_for(term::wait_key(kbuf));
+                match act {
+                    Action::Quit => { quit = true; }
+                    Action::Restart => { restart = true; }
+                    Action::Nothing => {}
+                    Action::Flag => { b.toggle_flag(cx, cy); }
+                    Action::Move(dx, dy) => {
+                        let nx: i64 = (cx as i64) + dx;
+                        let ny: i64 = (cy as i64) + dy;
+                        if nx >= 0i64 && nx < (cols as i64) {
+                            cx = nx as u64;
+                        }
+                        if ny >= 0i64 && ny < (rows as i64) {
+                            cy = ny as u64;
+                        }
+                    }
+                    Action::Reveal => {
+                        if !started {
+                            // Mines are placed after the first click, so it never hits one.
+                            if !b.place_mines(pool, wanted, cx, cy, rng) {
+                                quit = true;
+                            }
+                            started = true;
+                            start_ms = term::now_ms();
+                        }
+                        let outcome: core::Outcome = b.chord(cx, cy, queue);
+                        match outcome {
+                            core::Outcome::Boomed => {
+                                over = true;
+                                boom_x = cx;
+                                boom_y = cy;
+                            }
+                            core::Outcome::Won => {
+                                over = true;
+                                won = true;
+                            }
+                            core::Outcome::Alive => {}
+                        }
+                    }
+                }
+            }
+
+            if quit || restart {
+                continue;
+            }
+
+            let mut final_ms: u64 = term::now_ms() -% start_ms;
+            // The clock ticks in milliseconds; a win cannot be faster than one.
+            if final_ms == 0u64 {
+                final_ms = 1u64;
+            }
+            if won {
+                if best_ms == 0u64 || final_ms < best_ms {
+                    best_ms = final_ms;
+                    if has_file {
+                        let _saved: i64 = save_best(fbuf[0..(path_len as u64)], final_ms, iobuf);
+                    }
+                }
+            }
+            if won {
+                draw(frame, b, cx, cy, true, boom_x, boom_y, 0u64, final_ms, best_ms,
+                     "WON  r again  q quit\n");
+            } else {
+                draw(frame, b, cx, cy, true, boom_x, boom_y, wanted -% b.flag_count(), final_ms, best_ms,
+                     "BOOM  r retry  q quit\n");
+            }
+            let mut waiting: bool = true;
+            while waiting && !quit {
+                match action_for(term::wait_key(kbuf)) {
+                    Action::Quit => { quit = true; }
+                    Action::Restart => { waiting = false; }
+                    Action::Reveal => { waiting = false; }
+                    Action::Move(_, _) | Action::Flag | Action::Nothing => {}
+                }
+            }
+        }
+        let _raw_off: i64 = term::raw_mode(false);
+        let _show: i64 = os::stdout_write("\x1b[?25h\n");
+    }
+    return 0u64;
+}

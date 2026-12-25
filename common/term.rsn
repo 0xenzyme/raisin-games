@@ -14,6 +14,7 @@ const KEY_QUIT: u64 = 7u64;
 const KEY_PAUSE: u64 = 8u64;
 const KEY_RESTART: u64 = 9u64;
 const KEY_CONFIRM: u64 = 10u64;
+const KEY_FLAG: u64 = 11u64;
 
 // How long to wait for the rest of an escape sequence after a lone ESC byte.
 const ESC_WAIT_MS: u64 = 25u64;
@@ -121,6 +122,7 @@ fn decode_key(buf: MutSlice<u8>, n: u64) -> u64 effect(pure) {
     if c == b' ' { return KEY_DROP; }
     if c == b'q' || c == b'Q' || c == 27u8 { return KEY_QUIT; }
     if c == b'p' || c == b'P' { return KEY_PAUSE; }
+    if c == b'f' || c == b'F' { return KEY_FLAG; }
     if c == b'r' || c == b'R' { return KEY_RESTART; }
     if c == b'\n' || c == b'\r' { return KEY_CONFIRM; }
     return KEY_NONE;
@@ -192,6 +194,8 @@ fn test_decode_arrows_and_letters() -> u64 effect(pure) {
         buf[0] = b'q';
         if decode_key(buf, 1u64) != KEY_QUIT { return 7u64; }
         if decode_key(buf, 0u64) != KEY_NONE { return 8u64; }
+        buf[0] = b'F';
+        if decode_key(buf, 1u64) != KEY_FLAG { return 9u64; }
     }
     return 0u64;
 }
