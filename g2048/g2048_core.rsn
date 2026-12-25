@@ -1,0 +1,212 @@
+// 2048 logic: 4x4 board of tile values (0 empty), slide/merge, spawn, win/lose.
+module g2048_core;
+
+const G_SIDE: u64 = 4u64;
+const G_CELLS: u64 = 16u64;
+
+fn lcg(seed: u64) -> u64 effect(pure) {
+    return seed *% 6364136223846793005u64 +% 1442695040888963407u64;
+}
+
+@verify(checked)
+fn idx(x: u64, y: u64) -> u64 effect(pure) {
+    return y * G_SIDE + x;
+}
+
+@verify(checked)
+fn slide_line(board: inout MutSlice<u64>, i0: u64, i1: u64, i2: u64, i3: u64) -> u64 effect(pure) {
+    // returns score gained
+    let mut vals: u64 = 0u64;
+    let mut a: u64 = board[i0];
+    let mut b: u64 = board[i1];
+    let mut c: u64 = board[i2];
+    let mut d: u64 = board[i3];
+    // compact toward i0 using a scratch reorder via locals
+    let mut packed0: u64 = 0u64;
+    let mut packed1: u64 = 0u64;
+    let mut packed2: u64 = 0u64;
+    let mut packed3: u64 = 0u64;
+    let mut n: u64 = 0u64;
+    if a != 0u64 { packed0 = a; n = 1u64; }
+    if b != 0u64 {
+        if n == 0u64 { packed0 = b; n = 1u64; }
+        else { packed1 = b; n = 2u64; }
+    }
+    if c != 0u64 {
+        if n == 0u64 { packed0 = c; n = 1u64; }
+        else if n == 1u64 { packed1 = c; n = 2u64; }
+        else { packed2 = c; n = 3u64; }
+    }
+    if d != 0u64 {
+        if n == 0u64 { packed0 = d; n = 1u64; }
+        else if n == 1u64 { packed1 = d; n = 2u64; }
+        else if n == 2u64 { packed2 = d; n = 3u64; }
+        else { packed3 = d; n = 4u64; }
+    }
+
+    let mut score: u64 = 0u64;
+    if packed0 != 0u64 && packed0 == packed1 {
+        packed0 = packed0 +% packed0;
+        score = score +% packed0;
+        packed1 = packed2;
+        packed2 = packed3;
+        packed3 = 0u64;
+    }
+    if packed1 != 0u64 && packed1 == packed2 {
+        packed1 = packed1 +% packed1;
+        score = score +% packed1;
+        packed2 = packed3;
+        packed3 = 0u64;
+    }
+    if packed2 != 0u64 && packed2 == packed3 {
+        packed2 = packed2 +% packed2;
+        score = score +% packed2;
+        packed3 = 0u64;
+    }
+
+    board[i0] = packed0;
+    board[i1] = packed1;
+    board[i2] = packed2;
+    board[i3] = packed3;
+    let _u: u64 = vals +% a +% b +% c +% d;
+    return score;
+}
+
+@verify(checked)
+fn moved(before: MutSlice<u64>, after: MutSlice<u64>) -> bool effect(pure) {
+    for i in 0..G_CELLS {
+        if before[i] != after[i] {
+            return true;
+        }
+    }
+    return false;
+}
+
+@verify(checked)
+fn copy_board(src: MutSlice<u64>, dst: inout MutSlice<u64>) -> void effect(pure) {
+    for i in 0..G_CELLS {
+        dst[i] = src[i];
+    }
+}
+
+@verify(checked)
+fn swipe(board: inout MutSlice<u64>, dir: u64) -> u64 effect(pure) {
+    // dir: 1 left 2 right 3 up 4 down. returns score gained
+    let mut score: u64 = 0u64;
+    if dir == 1u64 {
+        for y in 0..G_SIDE {
+            score = score +% slide_line(board, idx(0u64, y), idx(1u64, y), idx(2u64, y), idx(3u64, y));
+        }
+    } else if dir == 2u64 {
+        for y in 0..G_SIDE {
+            score = score +% slide_line(board, idx(3u64, y), idx(2u64, y), idx(1u64, y), idx(0u64, y));
+        }
+    } else if dir == 3u64 {
+        for x in 0..G_SIDE {
+            score = score +% slide_line(board, idx(x, 0u64), idx(x, 1u64), idx(x, 2u64), idx(x, 3u64));
+        }
+    } else if dir == 4u64 {
+        for x in 0..G_SIDE {
+            score = score +% slide_line(board, idx(x, 3u64), idx(x, 2u64), idx(x, 1u64), idx(x, 0u64));
+        }
+    }
+    return score;
+}
+
+@verify(checked)
+fn empty_count(board: MutSlice<u64>) -> u64 effect(pure) {
+    let mut n: u64 = 0u64;
+    for i in 0..G_CELLS {
+        if board[i] == 0u64 {
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+@verify(checked)
+fn spawn(board: inout MutSlice<u64>, seed: u64) -> u64 effect(pure) {
+    let empty: u64 = empty_count(board);
+    if empty == 0u64 {
+        return seed;
+    }
+    let mut s: u64 = lcg(seed);
+    let mut pick: u64 = (s >> 33u64) % empty;
+    let mut val: u64 = 2u64;
+    if ((s >> 48u64) % 10u64) == 0u64 {
+        val = 4u64;
+    }
+    for i in 0..G_CELLS {
+        if board[i] == 0u64 {
+            if pick == 0u64 {
+                board[i] = val;
+                return s;
+            }
+            pick = pick -% 1u64;
+        }
+    }
+    return s;
+}
+
+@verify(checked)
+fn has_move(board: MutSlice<u64>) -> bool effect(pure) {
+    if empty_count(board) > 0u64 {
+        return true;
+    }
+    for y in 0..G_SIDE {
+        for x in 0..G_SIDE {
+            let v: u64 = board[idx(x, y)];
+            if x +% 1u64 < G_SIDE && board[idx(x +% 1u64, y)] == v {
+                return true;
+            }
+            if y +% 1u64 < G_SIDE && board[idx(x, y +% 1u64)] == v {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+@verify(checked)
+fn max_tile(board: MutSlice<u64>) -> u64 effect(pure) {
+    let mut m: u64 = 0u64;
+    for i in 0..G_CELLS {
+        if board[i] > m {
+            m = board[i];
+        }
+    }
+    return m;
+}
+
+@test
+fn test_merge_row_left() -> u64 effect(pure) {
+    arena mem(1024u64) {
+        let board: MutSlice<u64> = mem.alloc_slice::<u64>(G_CELLS);
+        for i in 0..G_CELLS { board[i] = 0u64; }
+        board[0] = 2u64;
+        board[1] = 2u64;
+        board[2] = 4u64;
+        board[3] = 4u64;
+        let gained: u64 = swipe(board, 1u64);
+        if board[0] != 4u64 || board[1] != 8u64 { return 1u64; }
+        if board[2] != 0u64 || board[3] != 0u64 { return 2u64; }
+        if gained != 12u64 { return 3u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_no_double_merge() -> u64 effect(pure) {
+    arena mem(1024u64) {
+        let board: MutSlice<u64> = mem.alloc_slice::<u64>(G_CELLS);
+        for i in 0..G_CELLS { board[i] = 0u64; }
+        board[0] = 2u64;
+        board[1] = 2u64;
+        board[2] = 2u64;
+        board[3] = 2u64;
+        let _g: u64 = swipe(board, 1u64);
+        if board[0] != 4u64 || board[1] != 4u64 { return 1u64; }
+        if board[2] != 0u64 || board[3] != 0u64 { return 2u64; }
+    }
+    return 0u64;
+}

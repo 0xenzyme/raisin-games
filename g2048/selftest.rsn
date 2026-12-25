@@ -1,0 +1,24 @@
+module g2048_native_selftest;
+
+import ./g2048_core as core;
+
+@verify(checked)
+fn main() -> u64 effect(pure) {
+    arena mem(1024u64) {
+        let board: MutSlice<u64> = mem.alloc_slice::<u64>(core::G_CELLS);
+        for i in 0..core::G_CELLS { board[i] = 0u64; }
+        board[0] = 2u64;
+        board[1] = 2u64;
+        board[2] = 4u64;
+        board[3] = 4u64;
+        let gained: u64 = core::swipe(board, 1u64);
+        if board[0] != 4u64 || board[1] != 8u64 { return 1u64; }
+        if board[2] != 0u64 || board[3] != 0u64 { return 2u64; }
+        if gained != 12u64 { return 3u64; }
+        if core::empty_count(board) != 14u64 { return 4u64; }
+        let seed: u64 = core::spawn(board, 1u64);
+        if seed == 0u64 { return 5u64; }
+        if core::empty_count(board) != 13u64 { return 6u64; }
+    }
+    return 0u64;
+}
