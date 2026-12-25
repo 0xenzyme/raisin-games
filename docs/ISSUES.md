@@ -6,7 +6,7 @@
 
 | Issue | 现象 | 游戏侧现状 |
 | --- | --- | --- |
-| [#1](https://github.com/weiyangzen/raisin/issues/1) | `os::*` 没有单调时钟、超时读 stdin、termios/ioctl | 用 `/proc/uptime` 计时；键盘走 `stty` raw + `os::read_file("/dev/tty")`。`read_file` 在 read 返回 0 时结束，所以配合 `min 0 time 0` 可以非阻塞取键 |
+| [#1](https://github.com/weiyangzen/raisin/issues/1) | `os::*` 没有单调时钟、超时读 stdin、termios/ioctl | 用 `/proc/uptime` 计时；键盘走 `scripts/play.sh` 设置的 `stty -icanon min 0 time 0`，再用 `os::read_file("/dev/tty")`。`read_file` 在 read 返回 0 时结束，所以这样可以非阻塞取键。规范模式下这次读取会一直等到回车 |
 | [#2](https://github.com/weiyangzen/raisin/issues/2) | `inout` 标量参数不写回，也不报错 | 游标用返回值传递 |
 | [#3](https://github.com/weiyangzen/raisin/issues/3) | `raisin test` 不把 `@test fn -> u64` 的非零返回当成失败 | 自测同时提供返回码为 0 的 native `selftest`；不要只信 `raisin test` 的退出码 |
 | [#4](https://github.com/weiyangzen/raisin/issues/4) | 跨模块同名 `const` 报 `E_DUP_CONST` | 不同模块的常量用不同名字 |

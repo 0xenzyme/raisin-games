@@ -15,7 +15,7 @@
 - 游戏源码在各游戏目录；共享约定在 `docs/`。
 - `raisin/` 是指向本机编译器 checkout 的软链接，目标是我们的 fork 工作副本。`origin` = `0xenzyme/raisin`，`upstream` = `weiyangzen/raisin`。
 - Issue 提到上游 `weiyangzen/raisin`。fork 只用于同步、验证、以及上游未合入前的最小临时补丁。
-- 因 [raisin#5](https://github.com/weiyangzen/raisin/issues/5)，编译命令的工作目录必须是 `raisin/`。
+- 因 [raisin#5](https://github.com/weiyangzen/raisin/issues/5)，编译命令的工作目录必须是 `raisin/`。游戏源码用绝对路径传入，因为 `raisin/` 是软链接，`../tetris` 不会指回本仓库。
 - 生成物是 Linux x86-64 ELF。macOS 上用 `raisin run --ref` 做逻辑验证；可玩路径要在 Linux x86-64 上跑。
 
 ## 卡住时怎么处理

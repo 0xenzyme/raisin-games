@@ -29,12 +29,12 @@ export RAISIN=$PWD/targets/x86_backend/raisin_x86/target/release/raisin
 
 ## 编译游戏
 
-因为 [raisin#5](https://github.com/weiyangzen/raisin/issues/5)，`stdlib::` 要从当前工作目录向上找。下面的命令都在本仓库的 `raisin/` 目录执行：
+因为 [raisin#5](https://github.com/weiyangzen/raisin/issues/5)，`stdlib::` 要从当前工作目录向上找。先 `cd` 进编译器 checkout。本仓库的 `raisin/` 是软链接，相对路径 `../tetris` 会解析到编译器目录旁边，所以游戏文件要用绝对路径：
 
 ```bash
-cd raisin
-$RAISIN test ../tetris/tetris.rsn
-$RAISIN build ../tetris/tetris.rsn -o /tmp/tetris --cpu scalar
+cd /path/to/raisin-games/raisin
+$RAISIN test /path/to/raisin-games/tetris/tetris.rsn
+$RAISIN build /path/to/raisin-games/tetris/tetris.rsn -o /tmp/tetris --cpu scalar
 ```
 
 `--cpu scalar` 最通用；Linux 上也可试 `avx2` / `avx512`。
@@ -43,6 +43,6 @@ $RAISIN build ../tetris/tetris.rsn -o /tmp/tetris --cpu scalar
 
 - 生成的是 Linux x86-64 静态 ELF，要在 Linux x86-64 上跑。
 - macOS 上 `raisin run <file> --ref` 走 RefEval，适合测纯逻辑；当前 RefEval 不会把游戏画面打到终端。
-- 可玩版依赖终端 raw 模式。启动脚本会设置 `stty`，退出时恢复。
+- 可玩版依赖终端 raw 模式。用 `scripts/play.sh /tmp/<game>` 启动，它会设置 `stty`，退出时恢复。
 
 各游戏自己的参数和按键写在对应目录的 README 里。

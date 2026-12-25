@@ -8,7 +8,11 @@
 
 | 游戏 | 目录 | 说明 |
 | --- | --- | --- |
-| Raisin Tetris | [`tetris/`](tetris/) | 终端俄罗斯方块：ANSI 渲染；当前主路径仍是自动演示 |
+| Raisin Tetris | [`tetris/`](tetris/) | 可玩的终端俄罗斯方块，也可自动演示 |
+| Raisin Snake | [`snake/`](snake/) | 可玩的终端贪吃蛇 |
+| Raisin 2048 | [`g2048/`](g2048/) | 可玩的终端 2048 |
+
+可玩模式用 [`scripts/play.sh`](scripts/play.sh) 启动，它会设置终端 raw 模式。
 
 ## 仓库
 
