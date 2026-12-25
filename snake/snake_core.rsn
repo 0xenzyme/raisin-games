@@ -1,0 +1,115 @@
+// Snake logic: 20x12 grid, body as parallel x/y arrays, food spawn, step + grow.
+module snake_core;
+
+const SN_COLS: u64 = 20u64;
+const SN_ROWS: u64 = 12u64;
+const SN_CELLS: u64 = 240u64;
+const DIR_LEFT: u64 = 1u64;
+const DIR_RIGHT: u64 = 2u64;
+const DIR_UP: u64 = 3u64;
+const DIR_DOWN: u64 = 4u64;
+
+fn lcg(seed: u64) -> u64 effect(pure) {
+    return seed *% 6364136223846793005u64 +% 1442695040888963407u64;
+}
+
+fn opposite(dir: u64) -> u64 effect(pure) {
+    if dir == DIR_LEFT { return DIR_RIGHT; }
+    if dir == DIR_RIGHT { return DIR_LEFT; }
+    if dir == DIR_UP { return DIR_DOWN; }
+    if dir == DIR_DOWN { return DIR_UP; }
+    return dir;
+}
+
+@verify(checked)
+fn occupies(xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64, x: u64, y: u64) -> bool effect(pure) {
+    for i in 0..len {
+        if (xs[i] as u64) == x && (ys[i] as u64) == y {
+            return true;
+        }
+    }
+    return false;
+}
+
+@verify(checked)
+fn place_food(xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64, seed: u64,
+              food: inout MutSlice<u8>) -> u64 effect(pure) {
+    let mut s: u64 = seed;
+    let mut tries: u64 = 0u64;
+    while tries < 400u64 {
+        s = lcg(s);
+        let x: u64 = (s >> 33u64) % SN_COLS;
+        let y: u64 = (s >> 41u64) % SN_ROWS;
+        if !occupies(xs, ys, len, x, y) {
+            food[0] = x as u8;
+            food[1] = y as u8;
+            return s;
+        }
+        tries = tries +% 1u64;
+    }
+    food[0] = 0u8;
+    food[1] = 0u8;
+    return s;
+}
+
+@verify(checked)
+fn step(xs: inout MutSlice<u8>, ys: inout MutSlice<u8>, len: u64, dir: u64,
+        food: MutSlice<u8>) -> u64 effect(pure) {
+    // returns new length; 0 means dead
+    let mut nx: i64 = xs[0] as i64;
+    let mut ny: i64 = ys[0] as i64;
+    if dir == DIR_LEFT { nx = nx - 1i64; }
+    if dir == DIR_RIGHT { nx = nx + 1i64; }
+    if dir == DIR_UP { ny = ny - 1i64; }
+    if dir == DIR_DOWN { ny = ny + 1i64; }
+    if nx < 0i64 || ny < 0i64 || nx >= 20i64 || ny >= 12i64 {
+        return 0u64;
+    }
+    let grow: bool = (nx as u64) == (food[0] as u64) && (ny as u64) == (food[1] as u64);
+    let mut check_len: u64 = len;
+    if !grow && len > 0u64 {
+        check_len = len -% 1u64;
+    }
+    if occupies(xs, ys, check_len, nx as u64, ny as u64) {
+        return 0u64;
+    }
+    let mut new_len: u64 = len;
+    if grow {
+        if len +% 1u64 > SN_CELLS {
+            return 0u64;
+        }
+        new_len = len +% 1u64;
+    }
+    let mut i: u64 = new_len -% 1u64;
+    while i > 0u64 {
+        xs[i] = xs[i -% 1u64];
+        ys[i] = ys[i -% 1u64];
+        i = i -% 1u64;
+    }
+    xs[0] = nx as u8;
+    ys[0] = ny as u8;
+    return new_len;
+}
+
+@test
+fn test_step_moves_right_and_grows() -> u64 effect(pure) {
+    arena mem(1024u64) {
+        let xs: MutSlice<u8> = mem.alloc_slice::<u8>(SN_CELLS);
+        let ys: MutSlice<u8> = mem.alloc_slice::<u8>(SN_CELLS);
+        let food: MutSlice<u8> = mem.alloc_slice::<u8>(2u64);
+        xs[0] = 5u8; ys[0] = 5u8;
+        xs[1] = 4u8; ys[1] = 5u8;
+        xs[2] = 3u8; ys[2] = 5u8;
+        food[0] = 6u8; food[1] = 5u8;
+        let n1: u64 = step(xs, ys, 3u64, DIR_RIGHT, food);
+        if n1 != 4u64 { return 1u64; }
+        if xs[0] != 6u8 || ys[0] != 5u8 { return 2u64; }
+        food[0] = 0u8; food[1] = 0u8;
+        let n2: u64 = step(xs, ys, n1, DIR_RIGHT, food);
+        if n2 != 4u64 { return 3u64; }
+        if xs[0] != 7u8 { return 4u64; }
+        let n3: u64 = step(xs, ys, n2, DIR_LEFT, food);
+        if n3 != 0u64 { return 5u64; }
+    }
+    return 0u64;
+}

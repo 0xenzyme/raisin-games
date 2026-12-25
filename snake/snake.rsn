@@ -1,0 +1,171 @@
+// Raisin (.rsn) Snake — playable terminal game.
+//
+// Usage:
+//   raisin build ../snake/snake.rsn -o /tmp/snake --cpu scalar
+//   ../scripts/play.sh /tmp/snake [tick_cs=12]
+
+module raisin_snake;
+
+import stdlib::os;
+import stdlib::str;
+import ./snake_core as core;
+import ../common/term as term;
+
+@verify(checked)
+fn parse_tick(abuf: inout MutSlice<u8>) -> u64 effect(io) {
+    if os::arg_count() <= 1u64 {
+        return 12u64;
+    }
+    let n: i64 = os::arg_copy(1u64, abuf);
+    if n <= 0i64 {
+        return 12u64;
+    }
+    let p: i64 = str::str_parse_u64(abuf[0..(n as u64)]);
+    if p > 0i64 {
+        return p as u64;
+    }
+    return 12u64;
+}
+
+@verify(checked)
+fn render(out: inout MutSlice<u8>, xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64,
+          food: MutSlice<u8>, score: u64, status: Slice<u8>) -> u64 effect(pure) {
+    let mut pos: u64 = 0u64;
+    pos = term::put_bytes(out, pos, "\x1b[HRAISIN SNAKE  score=");
+    pos = term::put_u64(out, pos, score);
+    pos = term::put_bytes(out, pos, "  len=");
+    pos = term::put_u64(out, pos, len);
+    pos = term::put_bytes(out, pos, "          \n+--------------------+\n");
+    for y in 0..core::SN_ROWS {
+        pos = term::put_bytes(out, pos, "|");
+        for x in 0..core::SN_COLS {
+            let mut mark: u64 = 0u64;
+            if (food[0] as u64) == x && (food[1] as u64) == y {
+                mark = 1u64;
+            }
+            for i in 0..len {
+                if (xs[i] as u64) == x && (ys[i] as u64) == y {
+                    if i == 0u64 {
+                        mark = 3u64;
+                    } else {
+                        mark = 2u64;
+                    }
+                }
+            }
+            if mark == 3u64 {
+                pos = term::put_bytes(out, pos, " @");
+            } else if mark == 2u64 {
+                pos = term::put_bytes(out, pos, " o");
+            } else if mark == 1u64 {
+                pos = term::put_bytes(out, pos, " *");
+            } else {
+                pos = term::put_bytes(out, pos, " .");
+            }
+        }
+        pos = term::put_bytes(out, pos, "|\n");
+    }
+    pos = term::put_bytes(out, pos, "+--------------------+\n");
+    pos = term::put_bytes(out, pos, status);
+    return pos;
+}
+
+@verify(checked)
+fn draw(frame: inout MutSlice<u8>, xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64,
+        food: MutSlice<u8>, score: u64, status: Slice<u8>) -> void effect(io) {
+    let flen: u64 = render(frame, xs, ys, len, food, score, status);
+    let _w: i64 = os::stdout_write(frame[0..flen]);
+}
+
+@verify(checked)
+fn reset_snake(xs: inout MutSlice<u8>, ys: inout MutSlice<u8>) -> void effect(pure) {
+    xs[0] = 8u8; ys[0] = 6u8;
+    xs[1] = 7u8; ys[1] = 6u8;
+    xs[2] = 6u8; ys[2] = 6u8;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(65536u64) {
+        let xs: MutSlice<u8> = mem.alloc_slice::<u8>(core::SN_CELLS);
+        let ys: MutSlice<u8> = mem.alloc_slice::<u8>(core::SN_CELLS);
+        let food: MutSlice<u8> = mem.alloc_slice::<u8>(2u64);
+        let frame: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
+        let tbuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+
+        let tick_cs: u64 = parse_tick(abuf);
+        let mut seed: u64 = term::uptime_cs(tbuf) +% 1u64;
+        let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+
+        let mut quit: bool = false;
+        while !quit {
+            reset_snake(xs, ys);
+            let mut len: u64 = 3u64;
+            let mut dir: u64 = core::DIR_RIGHT;
+            let mut pending: u64 = dir;
+            seed = core::place_food(xs, ys, len, seed, food);
+            let mut score: u64 = 0u64;
+            let mut dead: bool = false;
+            let mut paused: bool = false;
+
+            while !dead && !quit {
+                if paused {
+                    draw(frame, xs, ys, len, food, score, "PAUSED  p resume  q quit          \n");
+                } else {
+                    draw(frame, xs, ys, len, food, score,
+                         "WASD/arrows move  P pause  Q quit     \n");
+                }
+
+                let next_cs: u64 = term::uptime_cs(tbuf) +% tick_cs;
+                while term::uptime_cs(tbuf) < next_cs && !quit {
+                    let key: u64 = term::poll_key(kbuf);
+                    if key == term::KEY_QUIT {
+                        quit = true;
+                    } else if key == term::KEY_PAUSE {
+                        paused = !paused;
+                    } else if !paused {
+                        if key == term::KEY_LEFT { pending = core::DIR_LEFT; }
+                        if key == term::KEY_RIGHT { pending = core::DIR_RIGHT; }
+                        if key == term::KEY_UP { pending = core::DIR_UP; }
+                        if key == term::KEY_DOWN { pending = core::DIR_DOWN; }
+                    }
+                }
+                if quit || paused {
+                    continue;
+                }
+                if pending != core::opposite(dir) {
+                    dir = pending;
+                }
+                let grown_before: u64 = len;
+                len = core::step(xs, ys, len, dir, food);
+                if len == 0u64 {
+                    dead = true;
+                    len = grown_before;
+                } else {
+                    if len > grown_before {
+                        score = score +% 10u64;
+                        seed = core::place_food(xs, ys, len, seed, food);
+                    }
+                }
+            }
+
+            if quit {
+                break;
+            }
+            draw(frame, xs, ys, len, food, score, "GAME OVER  R restart  Q quit       \n");
+            let mut waiting: bool = true;
+            while waiting && !quit {
+                let key: u64 = term::poll_key(kbuf);
+                if key == term::KEY_QUIT {
+                    quit = true;
+                    waiting = false;
+                } else if key == term::KEY_RESTART || key == term::KEY_CONFIRM {
+                    waiting = false;
+                }
+            }
+        }
+        let _show: i64 = os::stdout_write("\x1b[?25h\n");
+    }
+    return 0u64;
+}
