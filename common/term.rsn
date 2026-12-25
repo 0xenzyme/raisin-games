@@ -128,27 +128,42 @@ fn decode_key(buf: MutSlice<u8>, n: u64) -> u64 effect(pure) {
 
 // Wait up to `timeout_ms` for one key. Returns KEY_NONE if nothing arrived.
 // Needs raw mode, otherwise the read waits for a whole line.
+//
+// Bytes are fetched one at a time so that a burst of keys is decoded key by key
+// instead of only the first byte of the burst being used. An escape sequence
+// (ESC [ X or ESC O X, arrows) arrives within ESC_WAIT_MS of its ESC; a lone ESC
+// is the Esc key.
 @verify(checked)
-fn read_key(kbuf: inout MutSlice<u8>, timeout_ms: u64) -> u64 effect(io) {
-    let n: i64 = os::stdin_read_timeout(timeout_ms, kbuf);
+fn read_key(kbuf: inout MutSlice<u8>, timeout_ms: u64) -> u64 effect(io)
+    requires(kbuf.len >= 3)
+{
+    let n: i64 = os::stdin_read_timeout(timeout_ms, kbuf[0..1]);
     if n <= 0i64 {
         return KEY_NONE;
     }
-    let mut count: u64 = n as u64;
-    if count == 1u64 && kbuf[0] == 27u8 {
-        // The rest of an arrow key sequence can arrive just after its ESC; give it a
-        // moment so that only a real ESC press reads as quit.
-        let more: i64 = os::stdin_read_timeout(ESC_WAIT_MS, kbuf[1..kbuf.len]);
-        if more > 0i64 {
-            count = count +% (more as u64);
-        }
+    if kbuf[0] != 27u8 {
+        return decode_key(kbuf, 1u64);
     }
-    return decode_key(kbuf, count);
+    let m: i64 = os::stdin_read_timeout(ESC_WAIT_MS, kbuf[1..2]);
+    if m <= 0i64 {
+        return KEY_QUIT;
+    }
+    if kbuf[1] != b'[' && kbuf[1] != b'O' {
+        // Some other key right after Esc: go with that key.
+        return decode_key(kbuf[1..kbuf.len], 1u64);
+    }
+    let f: i64 = os::stdin_read_timeout(ESC_WAIT_MS, kbuf[2..3]);
+    if f <= 0i64 {
+        return KEY_NONE;
+    }
+    return decode_key(kbuf, 3u64);
 }
 
 // Block until a key is pressed.
 @verify(checked)
-fn wait_key(kbuf: inout MutSlice<u8>) -> u64 effect(io) {
+fn wait_key(kbuf: inout MutSlice<u8>) -> u64 effect(io)
+    requires(kbuf.len >= 3)
+{
     let mut key: u64 = KEY_NONE;
     while key == KEY_NONE {
         key = read_key(kbuf, 1000u64);
