@@ -1,0 +1,171 @@
+// Shared terminal helpers for Raisin games.
+// Timing uses /proc/uptime; keys use non-blocking /dev/tty after the launcher sets stty raw.
+module game_term;
+
+import stdlib::os;
+
+const KEY_NONE: u64 = 0u64;
+const KEY_LEFT: u64 = 1u64;
+const KEY_RIGHT: u64 = 2u64;
+const KEY_UP: u64 = 3u64;
+const KEY_DOWN: u64 = 4u64;
+const KEY_ROT: u64 = 5u64;
+const KEY_DROP: u64 = 6u64;
+const KEY_QUIT: u64 = 7u64;
+const KEY_PAUSE: u64 = 8u64;
+const KEY_RESTART: u64 = 9u64;
+const KEY_CONFIRM: u64 = 10u64;
+
+@verify(checked)
+fn parse_uptime_cs(s: Slice<u8>) -> u64 effect(pure) {
+    let mut whole: u64 = 0u64;
+    let mut frac: u64 = 0u64;
+    let mut fd: u64 = 0u64;
+    let mut dot: bool = false;
+    for i in 0..s.len {
+        let c: u8 = s[i];
+        if c == b'.' {
+            dot = true;
+            continue;
+        }
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        let d: u64 = (c - b'0') as u64;
+        if !dot {
+            whole = whole *% 10u64 +% d;
+        } else {
+            if fd == 0u64 {
+                frac = d *% 10u64;
+                fd = 1u64;
+            } else {
+                if fd == 1u64 {
+                    frac = frac +% d;
+                    fd = 2u64;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    return whole *% 100u64 +% frac;
+}
+
+@verify(checked)
+fn uptime_cs(buf: inout MutSlice<u8>) -> u64 effect(io) {
+    let n: i64 = os::read_file("/proc/uptime", buf);
+    if n <= 0i64 {
+        return 0u64;
+    }
+    let s: Slice<u8> = buf[0..(n as u64)];
+    return parse_uptime_cs(s);
+}
+
+@verify(checked)
+fn wait_until(target: u64, tbuf: inout MutSlice<u8>) -> void effect(io) {
+    let mut spins: u64 = 0u64;
+    while uptime_cs(tbuf) < target {
+        spins = spins +% 1u64;
+        if spins > 10000000u64 {
+            return;
+        }
+    }
+}
+
+@verify(checked)
+fn put_bytes(out: inout MutSlice<u8>, pos: u64, s: Slice<u8>) -> u64 effect(pure) {
+    let mut p: u64 = pos;
+    for i in 0..s.len {
+        out[p] = s[i];
+        p = p +% 1u64;
+    }
+    return p;
+}
+
+@verify(checked)
+fn put_u64(out: inout MutSlice<u8>, pos: u64, v: u64) -> u64 effect(pure) {
+    let mut p: u64 = pos;
+    if v == 0u64 {
+        out[p] = b'0';
+        return p +% 1u64;
+    }
+    let mut pw: u64 = 1u64;
+    let lim: u64 = v / 10u64;
+    while pw <= lim {
+        pw = pw *% 10u64;
+    }
+    let mut rem: u64 = v;
+    while pw > 0u64 {
+        let d: u64 = rem / pw;
+        out[p] = (b'0' as u64 +% d) as u8;
+        p = p +% 1u64;
+        rem = rem -% d *% pw;
+        pw = pw / 10u64;
+    }
+    return p;
+}
+
+@verify(checked)
+fn decode_key(buf: MutSlice<u8>, n: u64) -> u64 effect(pure) {
+    if n == 0u64 {
+        return KEY_NONE;
+    }
+    let c: u8 = buf[0];
+    if n >= 3u64 && c == 27u8 && buf[1] == b'[' {
+        let k: u8 = buf[2];
+        if k == b'A' { return KEY_UP; }
+        if k == b'B' { return KEY_DOWN; }
+        if k == b'C' { return KEY_RIGHT; }
+        if k == b'D' { return KEY_LEFT; }
+        return KEY_NONE;
+    }
+    if c == b'a' || c == b'A' || c == b'h' || c == b'H' { return KEY_LEFT; }
+    if c == b'd' || c == b'D' || c == b'l' || c == b'L' { return KEY_RIGHT; }
+    if c == b'w' || c == b'W' || c == b'k' || c == b'K' { return KEY_UP; }
+    if c == b's' || c == b'S' || c == b'j' || c == b'J' { return KEY_DOWN; }
+    if c == b'x' || c == b'X' { return KEY_ROT; }
+    if c == b' ' { return KEY_DROP; }
+    if c == b'q' || c == b'Q' || c == 27u8 { return KEY_QUIT; }
+    if c == b'p' || c == b'P' { return KEY_PAUSE; }
+    if c == b'r' || c == b'R' { return KEY_RESTART; }
+    if c == b'\n' || c == b'\r' { return KEY_CONFIRM; }
+    return KEY_NONE;
+}
+
+@verify(checked)
+fn poll_key(kbuf: inout MutSlice<u8>) -> u64 effect(io) {
+    let n: i64 = os::read_file("/dev/tty", kbuf);
+    if n <= 0i64 {
+        return KEY_NONE;
+    }
+    return decode_key(kbuf, n as u64);
+}
+
+@test
+fn test_parse_uptime_cs() -> u64 effect(pure) {
+    if parse_uptime_cs("12.34 0.00\n") != 1234u64 { return 1u64; }
+    if parse_uptime_cs("0.05") != 5u64 { return 2u64; }
+    if parse_uptime_cs("7") != 700u64 { return 3u64; }
+    return 0u64;
+}
+
+@test
+fn test_decode_arrows_and_letters() -> u64 effect(pure) {
+    arena mem(64u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        buf[0] = 27u8;
+        buf[1] = b'[';
+        buf[2] = b'A';
+        if decode_key(buf, 3u64) != KEY_UP { return 1u64; }
+        buf[2] = b'D';
+        if decode_key(buf, 3u64) != KEY_LEFT { return 2u64; }
+        buf[0] = b'a';
+        if decode_key(buf, 1u64) != KEY_LEFT { return 3u64; }
+        buf[0] = b' ';
+        if decode_key(buf, 1u64) != KEY_DROP { return 4u64; }
+        buf[0] = b'q';
+        if decode_key(buf, 1u64) != KEY_QUIT { return 5u64; }
+        if decode_key(buf, 0u64) != KEY_NONE { return 6u64; }
+    }
+    return 0u64;
+}
