@@ -87,6 +87,19 @@ else
     fail=1
 fi
 
+# The same win has to work whether the best time file exists or not.
+rm -f /tmp/best2
+play mw2 '( sleep 0.5; printf " "; sleep 0.5; printf "q"; sleep 0.5 )' minesweeper 4 4 7 /tmp/best2
+check "minesweeper win with a best time file that does not exist yet, quit" 0 $?
+if grep -q '^[0-9]*$' /tmp/best2 2>/dev/null; then
+    echo "ok   minesweeper created the best time file"
+else
+    echo "FAIL minesweeper did not create the best time file"
+    fail=1
+fi
+play mw3 '( sleep 0.5; printf " "; sleep 0.5; printf "q"; sleep 0.5 )' minesweeper 4 4 7
+check "minesweeper win without a best time file, quit" 0 $?
+
 play ml '( sleep 0.5; printf " \033[A\033[A \033[D \033[D \033[B \033[B \033[Bf"; sleep 1; printf "rq"; sleep 0.5 )' minesweeper 4 4 5
 check "minesweeper forced loss, flag, restart, quit" 0 $?
 seen ml BOOM "minesweeper hit a mine (all keys of the burst were processed)"

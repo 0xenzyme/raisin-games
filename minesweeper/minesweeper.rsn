@@ -275,9 +275,10 @@ fn main() -> u64 effect(io) {
         if os::arg_count() >= 5u64 {
             path_len = os::arg_copy(4u64, fbuf);
         }
-        let has_file: bool = path_len > 0i64;
+        // The condition is spelled out at both uses on purpose: a bool that is
+        // computed once and tested twice loses its value at O2 (raisin#19).
         let mut best_ms: u64 = 0u64;
-        if has_file {
+        if path_len > 0i64 {
             let loaded: Result<u64, u64> = load_best(fbuf[0..(path_len as u64)], iobuf);
             if loaded.is_ok() {
                 best_ms = loaded.unwrap_or(0u64);
@@ -367,7 +368,7 @@ fn main() -> u64 effect(io) {
             if won {
                 if best_ms == 0u64 || final_ms < best_ms {
                     best_ms = final_ms;
-                    if has_file {
+                    if path_len > 0i64 {
                         let _saved: i64 = save_best(fbuf[0..(path_len as u64)], final_ms, iobuf);
                     }
                 }
