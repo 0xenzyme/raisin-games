@@ -1,5 +1,4 @@
-// Shared terminal helpers for Raisin games.
-// Timing uses /proc/uptime; keys use non-blocking /dev/tty after the launcher sets stty raw.
+// Shared terminal helpers for Raisin games: raw mode, timed key reads, timing, text output.
 module game_term;
 
 import stdlib::os;
@@ -16,93 +15,87 @@ const KEY_PAUSE: u64 = 8u64;
 const KEY_RESTART: u64 = 9u64;
 const KEY_CONFIRM: u64 = 10u64;
 
+// How long to wait for the rest of an escape sequence after a lone ESC byte.
+const ESC_WAIT_MS: u64 = 25u64;
+
 @verify(checked)
-fn parse_uptime_cs(s: Slice<u8>) -> u64 effect(pure) {
-    let mut whole: u64 = 0u64;
-    let mut frac: u64 = 0u64;
-    let mut fd: u64 = 0u64;
-    let mut dot: bool = false;
-    for i in 0..s.len {
-        let c: u8 = s[i];
-        if c == b'.' {
-            dot = true;
-            continue;
-        }
-        if c < b'0' || c > b'9' {
-            break;
-        }
-        let d: u64 = (c - b'0') as u64;
-        if !dot {
-            whole = whole *% 10u64 +% d;
-        } else {
-            if fd == 0u64 {
-                frac = d *% 10u64;
-                fd = 1u64;
-            } else {
-                if fd == 1u64 {
-                    frac = frac +% d;
-                    fd = 2u64;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    return whole *% 100u64 +% frac;
+fn now_ms() -> u64 effect(io) {
+    return os::monotonic_ms();
 }
 
 @verify(checked)
-fn uptime_cs(buf: inout MutSlice<u8>) -> u64 effect(io) {
-    let n: i64 = os::read_file("/proc/uptime", buf);
-    if n <= 0i64 {
+fn sleep_ms(ms: u64) -> i64 effect(io) {
+    return os::sleep_ms(ms);
+}
+
+// Switch stdin between raw and cooked mode. Returns 0, or a negative errno
+// such as -25 (ENOTTY) when stdin is not a terminal.
+@verify(checked)
+fn raw_mode(on: bool) -> i64 effect(io) {
+    return os::stdin_raw(on);
+}
+
+// Milliseconds until `deadline_ms`, clamped to [0, cap_ms]. A deadline that
+// already passed gives 0.
+@verify(checked)
+fn ms_until(deadline_ms: u64, cap_ms: u64) -> u64 effect(io) {
+    let now: u64 = os::monotonic_ms();
+    let left: i64 = (deadline_ms as i64) - (now as i64);
+    if left <= 0i64 {
         return 0u64;
     }
-    let s: Slice<u8> = buf[0..(n as u64)];
-    return parse_uptime_cs(s);
+    if left > (cap_ms as i64) {
+        return cap_ms;
+    }
+    return left as u64;
+}
+
+// Seed material from the kernel's random pool, falling back to the clock.
+@verify(checked)
+fn random_seed(rnd: inout MutSlice<u8>) -> u64 effect(io)
+    requires(rnd.len >= 8) {
+    let rc: i64 = os::getrandom(rnd, 8u64);
+    if rc != 8i64 {
+        return os::monotonic_ms() +% 1u64;
+    }
+    let mut acc: u64 = 0u64;
+    for i in 0..8u64 {
+        acc = (acc << 8u64) | (rnd[i] as u64);
+    }
+    if acc == 0u64 {
+        return 1u64;
+    }
+    return acc;
 }
 
 @verify(checked)
-fn wait_until(target: u64, tbuf: inout MutSlice<u8>) -> void effect(io) {
-    let mut spins: u64 = 0u64;
-    while uptime_cs(tbuf) < target {
-        spins = spins +% 1u64;
-        if spins > 10000000u64 {
-            return;
+fn put_bytes(out: inout MutSlice<u8>, pos: inout u64, s: Slice<u8>) -> void effect(pure) {
+    for i in 0..s.len {
+        out[pos] = s[i];
+        pos = pos +% 1u64;
+    }
+}
+
+@verify(checked)
+fn put_u64(out: inout MutSlice<u8>, pos: inout u64, v: u64) -> void effect(pure) {
+    if v == 0u64 {
+        out[pos] = b'0';
+        pos = pos +% 1u64;
+    } else {
+        let mut pw: u64 = 1u64;
+        let lim: u64 = v / 10u64;
+        while pw <= lim {
+            pw = pw *% 10u64;
+        }
+        let mut rem: u64 = v;
+        while pw > 0u64 {
+            let d: u64 = rem / pw;
+            out[pos] = (b'0' as u64 +% d) as u8;
+            pos = pos +% 1u64;
+            rem = rem -% d *% pw;
+            pw = pw / 10u64;
         }
     }
-}
-
-@verify(checked)
-fn put_bytes(out: inout MutSlice<u8>, pos: u64, s: Slice<u8>) -> u64 effect(pure) {
-    let mut p: u64 = pos;
-    for i in 0..s.len {
-        out[p] = s[i];
-        p = p +% 1u64;
-    }
-    return p;
-}
-
-@verify(checked)
-fn put_u64(out: inout MutSlice<u8>, pos: u64, v: u64) -> u64 effect(pure) {
-    let mut p: u64 = pos;
-    if v == 0u64 {
-        out[p] = b'0';
-        return p +% 1u64;
-    }
-    let mut pw: u64 = 1u64;
-    let lim: u64 = v / 10u64;
-    while pw <= lim {
-        pw = pw *% 10u64;
-    }
-    let mut rem: u64 = v;
-    while pw > 0u64 {
-        let d: u64 = rem / pw;
-        out[p] = (b'0' as u64 +% d) as u8;
-        p = p +% 1u64;
-        rem = rem -% d *% pw;
-        pw = pw / 10u64;
-    }
-    return p;
 }
 
 @verify(checked)
@@ -111,7 +104,8 @@ fn decode_key(buf: MutSlice<u8>, n: u64) -> u64 effect(pure) {
         return KEY_NONE;
     }
     let c: u8 = buf[0];
-    if n >= 3u64 && c == 27u8 && buf[1] == b'[' {
+    // ESC [ X is the usual arrow key sequence; ESC O X is sent in application cursor mode.
+    if n >= 3u64 && c == 27u8 && (buf[1] == b'[' || buf[1] == b'O') {
         let k: u8 = buf[2];
         if k == b'A' { return KEY_UP; }
         if k == b'B' { return KEY_DOWN; }
@@ -132,21 +126,34 @@ fn decode_key(buf: MutSlice<u8>, n: u64) -> u64 effect(pure) {
     return KEY_NONE;
 }
 
+// Wait up to `timeout_ms` for one key. Returns KEY_NONE if nothing arrived.
+// Needs raw mode, otherwise the read waits for a whole line.
 @verify(checked)
-fn poll_key(kbuf: inout MutSlice<u8>) -> u64 effect(io) {
-    let n: i64 = os::read_file("/dev/tty", kbuf);
+fn read_key(kbuf: inout MutSlice<u8>, timeout_ms: u64) -> u64 effect(io) {
+    let n: i64 = os::stdin_read_timeout(timeout_ms, kbuf);
     if n <= 0i64 {
         return KEY_NONE;
     }
-    return decode_key(kbuf, n as u64);
+    let mut count: u64 = n as u64;
+    if count == 1u64 && kbuf[0] == 27u8 {
+        // The rest of an arrow key sequence can arrive just after its ESC; give it a
+        // moment so that only a real ESC press reads as quit.
+        let more: i64 = os::stdin_read_timeout(ESC_WAIT_MS, kbuf[1..kbuf.len]);
+        if more > 0i64 {
+            count = count +% (more as u64);
+        }
+    }
+    return decode_key(kbuf, count);
 }
 
-@test
-fn test_parse_uptime_cs() -> u64 effect(pure) {
-    if parse_uptime_cs("12.34 0.00\n") != 1234u64 { return 1u64; }
-    if parse_uptime_cs("0.05") != 5u64 { return 2u64; }
-    if parse_uptime_cs("7") != 700u64 { return 3u64; }
-    return 0u64;
+// Block until a key is pressed.
+@verify(checked)
+fn wait_key(kbuf: inout MutSlice<u8>) -> u64 effect(io) {
+    let mut key: u64 = KEY_NONE;
+    while key == KEY_NONE {
+        key = read_key(kbuf, 1000u64);
+    }
+    return key;
 }
 
 @test
@@ -159,13 +166,54 @@ fn test_decode_arrows_and_letters() -> u64 effect(pure) {
         if decode_key(buf, 3u64) != KEY_UP { return 1u64; }
         buf[2] = b'D';
         if decode_key(buf, 3u64) != KEY_LEFT { return 2u64; }
+        buf[1] = b'O';
+        buf[2] = b'B';
+        if decode_key(buf, 3u64) != KEY_DOWN { return 3u64; }
+        if decode_key(buf, 1u64) != KEY_QUIT { return 4u64; }
         buf[0] = b'a';
-        if decode_key(buf, 1u64) != KEY_LEFT { return 3u64; }
+        if decode_key(buf, 1u64) != KEY_LEFT { return 5u64; }
         buf[0] = b' ';
-        if decode_key(buf, 1u64) != KEY_DROP { return 4u64; }
+        if decode_key(buf, 1u64) != KEY_DROP { return 6u64; }
         buf[0] = b'q';
-        if decode_key(buf, 1u64) != KEY_QUIT { return 5u64; }
-        if decode_key(buf, 0u64) != KEY_NONE { return 6u64; }
+        if decode_key(buf, 1u64) != KEY_QUIT { return 7u64; }
+        if decode_key(buf, 0u64) != KEY_NONE { return 8u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_put_helpers_advance_the_cursor() -> u64 effect(pure) {
+    arena mem(64u64) {
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let mut pos: u64 = 0u64;
+        put_bytes(out, pos, "ab");
+        if pos != 2u64 { return 1u64; }
+        put_u64(out, pos, 305u64);
+        if pos != 5u64 { return 2u64; }
+        put_u64(out, pos, 0u64);
+        if pos != 6u64 { return 3u64; }
+        if out[0] != b'a' || out[1] != b'b' || out[2] != b'3' || out[3] != b'0' { return 4u64; }
+        if out[4] != b'5' || out[5] != b'0' { return 5u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_ms_until_clamps_to_cap_and_zero() -> u64 effect(io) {
+    let t0: u64 = now_ms();
+    let soon: u64 = ms_until(t0 +% 30u64, 50u64);
+    if soon == 0u64 || soon > 30u64 { return 1u64; }
+    if ms_until(t0 +% 500u64, 50u64) != 50u64 { return 2u64; }
+    if ms_until(t0, 50u64) != 0u64 { return 3u64; }
+    if ms_until(t0 -% 1u64, 50u64) != 0u64 { return 4u64; }
+    return 0u64;
+}
+
+@test
+fn test_random_seed_is_never_zero() -> u64 effect(io) {
+    arena mem(64u64) {
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        if random_seed(rnd) == 0u64 { return 1u64; }
     }
     return 0u64;
 }

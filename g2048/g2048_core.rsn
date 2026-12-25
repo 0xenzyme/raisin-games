@@ -210,3 +210,22 @@ fn test_no_double_merge() -> u64 effect(pure) {
     }
     return 0u64;
 }
+
+@test
+fn test_spawn_fills_exactly_one_empty_cell() -> u64 effect(pure) {
+    arena mem(1024u64) {
+        let board: MutSlice<u64> = mem.alloc_slice::<u64>(G_CELLS);
+        for i in 0..G_CELLS { board[i] = 0u64; }
+        board[0] = 2u64;
+        if empty_count(board) != 15u64 { return 1u64; }
+        let seed: u64 = spawn(board, 1u64);
+        if seed == 0u64 { return 2u64; }
+        if empty_count(board) != 14u64 { return 3u64; }
+        // A full board has nowhere to spawn: the seed comes back unchanged.
+        for i in 0..G_CELLS { board[i] = 2u64; }
+        let idle: u64 = spawn(board, 7u64);
+        if idle != 7u64 { return 4u64; }
+        if empty_count(board) != 0u64 { return 5u64; }
+    }
+    return 0u64;
+}

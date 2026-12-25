@@ -1,8 +1,8 @@
 // Raisin (.rsn) Snake — playable terminal game.
 //
 // Usage:
-//   raisin build ../snake/snake.rsn -o /tmp/snake --cpu scalar
-//   ../scripts/play.sh /tmp/snake [tick_cs=12]
+//   raisin build snake/snake.rsn -o /tmp/snake --cpu scalar
+//   scripts/play.sh /tmp/snake [tick_ms=120]
 
 module raisin_snake;
 
@@ -14,30 +14,30 @@ import ../common/term as term;
 @verify(checked)
 fn parse_tick(abuf: inout MutSlice<u8>) -> u64 effect(io) {
     if os::arg_count() <= 1u64 {
-        return 12u64;
+        return 120u64;
     }
     let n: i64 = os::arg_copy(1u64, abuf);
     if n <= 0i64 {
-        return 12u64;
+        return 120u64;
     }
     let p: i64 = str::str_parse_u64(abuf[0..(n as u64)]);
     if p > 0i64 {
         return p as u64;
     }
-    return 12u64;
+    return 120u64;
 }
 
 @verify(checked)
 fn render(out: inout MutSlice<u8>, xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64,
           food: MutSlice<u8>, score: u64, status: Slice<u8>) -> u64 effect(pure) {
     let mut pos: u64 = 0u64;
-    pos = term::put_bytes(out, pos, "\x1b[HRAISIN SNAKE  score=");
-    pos = term::put_u64(out, pos, score);
-    pos = term::put_bytes(out, pos, "  len=");
-    pos = term::put_u64(out, pos, len);
-    pos = term::put_bytes(out, pos, "          \n+--------------------+\n");
+    term::put_bytes(out, pos, "\x1b[HRAISIN SNAKE  score=");
+    term::put_u64(out, pos, score);
+    term::put_bytes(out, pos, "  len=");
+    term::put_u64(out, pos, len);
+    term::put_bytes(out, pos, "          \n+--------------------+\n");
     for y in 0..core::SN_ROWS {
-        pos = term::put_bytes(out, pos, "|");
+        term::put_bytes(out, pos, "|");
         for x in 0..core::SN_COLS {
             let mut mark: u64 = 0u64;
             if (food[0] as u64) == x && (food[1] as u64) == y {
@@ -53,19 +53,19 @@ fn render(out: inout MutSlice<u8>, xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64,
                 }
             }
             if mark == 3u64 {
-                pos = term::put_bytes(out, pos, " @");
+                term::put_bytes(out, pos, " @");
             } else if mark == 2u64 {
-                pos = term::put_bytes(out, pos, " o");
+                term::put_bytes(out, pos, " o");
             } else if mark == 1u64 {
-                pos = term::put_bytes(out, pos, " *");
+                term::put_bytes(out, pos, " *");
             } else {
-                pos = term::put_bytes(out, pos, " .");
+                term::put_bytes(out, pos, " .");
             }
         }
-        pos = term::put_bytes(out, pos, "|\n");
+        term::put_bytes(out, pos, "|\n");
     }
-    pos = term::put_bytes(out, pos, "+--------------------+\n");
-    pos = term::put_bytes(out, pos, status);
+    term::put_bytes(out, pos, "+--------------------+\n");
+    term::put_bytes(out, pos, status);
     return pos;
 }
 
@@ -90,12 +90,19 @@ fn main() -> u64 effect(io) {
         let ys: MutSlice<u8> = mem.alloc_slice::<u8>(core::SN_CELLS);
         let food: MutSlice<u8> = mem.alloc_slice::<u8>(2u64);
         let frame: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
-        let tbuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
         let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
         let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
 
-        let tick_cs: u64 = parse_tick(abuf);
-        let mut seed: u64 = term::uptime_cs(tbuf) +% 1u64;
+        if term::raw_mode(true) != 0i64 {
+            let _e: i64 = os::stderr_write("snake: needs a terminal on stdin, e.g. scripts/play.sh /tmp/snake\n");
+            return 2u64;
+        }
+        let mut tick_ms: u64 = parse_tick(abuf);
+        if tick_ms == 0u64 {
+            tick_ms = 1u64;
+        }
+        let mut seed: u64 = term::random_seed(rnd);
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
 
         let mut quit: bool = false;
@@ -117,9 +124,12 @@ fn main() -> u64 effect(io) {
                          "WASD/arrows move  P pause  Q quit     \n");
                 }
 
-                let next_cs: u64 = term::uptime_cs(tbuf) +% tick_cs;
-                while term::uptime_cs(tbuf) < next_cs && !quit {
-                    let key: u64 = term::poll_key(kbuf);
+                // Collect keys until the step is due, then step: the snake moves once
+                // per tick no matter how fast keys arrive.
+                let next_ms: u64 = term::now_ms() +% tick_ms;
+                let mut left: u64 = term::ms_until(next_ms, tick_ms);
+                while left > 0u64 && !quit {
+                    let key: u64 = term::read_key(kbuf, left);
                     if key == term::KEY_QUIT {
                         quit = true;
                     } else if key == term::KEY_PAUSE {
@@ -130,6 +140,7 @@ fn main() -> u64 effect(io) {
                         if key == term::KEY_UP { pending = core::DIR_UP; }
                         if key == term::KEY_DOWN { pending = core::DIR_DOWN; }
                     }
+                    left = term::ms_until(next_ms, tick_ms);
                 }
                 if quit || paused {
                     continue;
@@ -156,15 +167,15 @@ fn main() -> u64 effect(io) {
             draw(frame, xs, ys, len, food, score, "GAME OVER  R restart  Q quit       \n");
             let mut waiting: bool = true;
             while waiting && !quit {
-                let key: u64 = term::poll_key(kbuf);
+                let key: u64 = term::wait_key(kbuf);
                 if key == term::KEY_QUIT {
                     quit = true;
-                    waiting = false;
                 } else if key == term::KEY_RESTART || key == term::KEY_CONFIRM {
                     waiting = false;
                 }
             }
         }
+        let _raw_off: i64 = term::raw_mode(false);
         let _show: i64 = os::stdout_write("\x1b[?25h\n");
     }
     return 0u64;

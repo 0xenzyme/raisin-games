@@ -1,4 +1,4 @@
-// Raisin (.rsn) Tetris — pure game logic shared by the game driver and native selftest.
+// Raisin (.rsn) Tetris — pure game logic, independent of rendering and input.
 //
 // 10x20 board, 7 tetrominoes x 4 rotations encoded as 4x4 bitmasks,
 // AABB collision, lock + line-clear.

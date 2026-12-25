@@ -1,9 +1,9 @@
 // Raisin (.rsn) Tetris — playable terminal game, with an optional auto-demo.
 //
 // Usage:
-//   raisin build ../tetris/tetris.rsn -o /tmp/tetris --cpu scalar
-//   ../scripts/play.sh /tmp/tetris
-//   /tmp/tetris demo [pieces=10] [tick_cs=6]
+//   raisin build tetris/tetris.rsn -o /tmp/tetris --cpu scalar
+//   scripts/play.sh /tmp/tetris [tick_ms=400]
+//   /tmp/tetris demo [pieces=10] [tick_ms=60]
 
 module raisin_tetris;
 
@@ -23,18 +23,18 @@ fn render(out: inout MutSlice<u8>, board: MutSlice<u8>, kind: u64, rot: u64,
     let mut pos: u64 = 0u64;
     let mask: u64 = core::shape_mask(kind, rot);
 
-    pos = term::put_bytes(out, pos, "\x1b[H");
-    pos = term::put_bytes(out, pos, "RAISIN TETRIS  score=");
-    pos = term::put_u64(out, pos, score);
-    pos = term::put_bytes(out, pos, "  lines=");
-    pos = term::put_u64(out, pos, lines_done);
-    pos = term::put_bytes(out, pos, "  next=");
-    pos = term::put_u64(out, pos, next_kind);
-    pos = term::put_bytes(out, pos, "      \n");
-    pos = term::put_bytes(out, pos, "+--------------------+\n");
+    term::put_bytes(out, pos, "\x1b[H");
+    term::put_bytes(out, pos, "RAISIN TETRIS  score=");
+    term::put_u64(out, pos, score);
+    term::put_bytes(out, pos, "  lines=");
+    term::put_u64(out, pos, lines_done);
+    term::put_bytes(out, pos, "  next=");
+    term::put_u64(out, pos, next_kind);
+    term::put_bytes(out, pos, "      \n");
+    term::put_bytes(out, pos, "+--------------------+\n");
 
     for y in 0..T_ROWS {
-        pos = term::put_bytes(out, pos, "|");
+        term::put_bytes(out, pos, "|");
         for x in 0..T_COLS {
             let mut cell: u64 = 0u64;
             let mut ckind: u64 = 0u64;
@@ -53,17 +53,17 @@ fn render(out: inout MutSlice<u8>, board: MutSlice<u8>, kind: u64, rot: u64,
                 }
             }
             if cell == 0u64 {
-                pos = term::put_bytes(out, pos, " .");
+                term::put_bytes(out, pos, " .");
             } else {
-                pos = term::put_bytes(out, pos, "\x1b[3");
-                pos = term::put_u64(out, pos, ckind);
-                pos = term::put_bytes(out, pos, "m[]\x1b[0m");
+                term::put_bytes(out, pos, "\x1b[3");
+                term::put_u64(out, pos, ckind);
+                term::put_bytes(out, pos, "m[]\x1b[0m");
             }
         }
-        pos = term::put_bytes(out, pos, "|\n");
+        term::put_bytes(out, pos, "|\n");
     }
-    pos = term::put_bytes(out, pos, "+--------------------+\n");
-    pos = term::put_bytes(out, pos, status);
+    term::put_bytes(out, pos, "+--------------------+\n");
+    term::put_bytes(out, pos, status);
     return pos;
 }
 
@@ -99,6 +99,21 @@ fn test_shape_masks_are_tetrominoes() -> u64 effect(pure) {
                 return 2u64;
             }
         }
+    }
+    return 0u64;
+}
+
+@test
+fn test_collides_with_floor_and_walls() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let board: MutSlice<u8> = mem.alloc_slice::<u8>(T_BOARD_LEN);
+        for i in 0..T_BOARD_LEN {
+            board[i] = 0u8;
+        }
+        if !core::collides(board, 0u64, 0u64, 3i64, 19i64) { return 1u64; }
+        if core::collides(board, 0u64, 0u64, 3i64, 0i64) { return 2u64; }
+        if !core::collides(board, 0u64, 1u64, -3i64, 0i64) { return 3u64; }
+        if !core::collides(board, 0u64, 1u64, 9i64, 0i64) { return 4u64; }
     }
     return 0u64;
 }
@@ -193,7 +208,7 @@ fn spawn_ok(board: MutSlice<u8>, kind: u64) -> bool effect(pure) {
 fn main() -> u64 effect(io) {
     let mut demo: bool = false;
     let mut max_pieces: u64 = 10u64;
-    let mut tick_cs: u64 = 40u64;
+    let mut tick_ms: u64 = 400u64;
     let mut seed: u64 = 0x9E3779B97F4A7C15u64;
     let mut score: u64 = 0u64;
     let mut lines_done: u64 = 0u64;
@@ -202,7 +217,7 @@ fn main() -> u64 effect(io) {
     arena mem(65536u64) {
         let board: MutSlice<u8> = mem.alloc_slice::<u8>(T_BOARD_LEN);
         let frame: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
-        let tbuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
         let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
         let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
         for i in 0..T_BOARD_LEN {
@@ -212,14 +227,28 @@ fn main() -> u64 effect(io) {
         demo = arg_is_demo(abuf);
         if demo {
             max_pieces = parse_arg_u64(2u64, abuf, 10u64);
-            tick_cs = parse_arg_u64(3u64, abuf, 6u64);
+            tick_ms = parse_arg_u64(3u64, abuf, 60u64);
         } else {
-            tick_cs = parse_arg_u64(1u64, abuf, 40u64);
+            tick_ms = parse_arg_u64(1u64, abuf, 400u64);
+        }
+        if tick_ms == 0u64 {
+            tick_ms = 1u64;
+        }
+
+        // Keys need raw mode. The demo works without a terminal and only reads keys
+        // when raw mode was available.
+        let keys: bool = term::raw_mode(true) == 0i64;
+        if !demo && !keys {
+            let _e: i64 = os::stderr_write("tetris: needs a terminal on stdin, e.g. scripts/play.sh /tmp/tetris\n");
+            return 2u64;
+        }
+        // The demo keeps a fixed seed so a run can be reproduced; a real game does not.
+        if !demo {
+            seed = term::random_seed(rnd);
         }
 
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
-        let mut next_cs: u64 = term::uptime_cs(tbuf);
-        seed = term::uptime_cs(tbuf) +% 1u64;
+        let mut next_ms: u64 = term::now_ms() +% tick_ms;
 
         let mut quit: bool = false;
         while !quit {
@@ -258,78 +287,68 @@ fn main() -> u64 effect(io) {
                 let mut falling: bool = true;
                 let mut paused: bool = false;
                 while falling && !quit {
-                    if paused {
+                    let mut key: u64 = term::KEY_NONE;
+                    if demo {
+                        draw(frame, board, kind, rot, cx, cy, score, lines_done, next_kind,
+                             "DEMO  q quit                       \n");
+                        let _s: i64 = term::sleep_ms(term::ms_until(next_ms, tick_ms));
+                        if keys {
+                            key = term::read_key(kbuf, 0u64);
+                        }
+                    } else if paused {
                         draw(frame, board, kind, rot, cx, cy, score, lines_done, next_kind,
                              "PAUSED  p resume  q quit          \n");
+                        key = term::read_key(kbuf, 250u64);
                     } else {
-                        if demo {
-                            draw(frame, board, kind, rot, cx, cy, score, lines_done, next_kind,
-                                 "DEMO  q quit                       \n");
-                        } else {
-                            draw(frame, board, kind, rot, cx, cy, score, lines_done, next_kind,
-                                 "A/D move  W rotate  S drop  Space slam  P pause  Q quit\n");
-                        }
+                        draw(frame, board, kind, rot, cx, cy, score, lines_done, next_kind,
+                             "A/D move  W rotate  S drop  Space slam  P pause  Q quit\n");
+                        // One gravity tick: wait for a key until the tick is due.
+                        key = term::read_key(kbuf, term::ms_until(next_ms, tick_ms));
                     }
 
-                    next_cs = term::uptime_cs(tbuf) +% tick_cs;
-                    let mut acted: bool = false;
-                    while term::uptime_cs(tbuf) < next_cs && !acted && !quit {
-                        if demo {
-                            let mut spins: u64 = 0u64;
-                            while term::uptime_cs(tbuf) < next_cs {
-                                spins = spins +% 1u64;
-                                if spins > 10000000u64 {
-                                    break;
-                                }
-                            }
-                            break;
+                    if key == term::KEY_QUIT {
+                        quit = true;
+                    } else if paused {
+                        if key == term::KEY_PAUSE {
+                            paused = false;
                         }
-                        let key: u64 = term::poll_key(kbuf);
-                        if key == term::KEY_QUIT {
-                            quit = true;
-                        } else if key == term::KEY_PAUSE {
-                            paused = !paused;
-                            acted = true;
-                        } else if !paused {
-                            if key == term::KEY_LEFT {
-                                if !core::collides(board, kind, rot, cx - 1i64, cy) {
-                                    cx = cx - 1i64;
-                                }
-                                acted = true;
-                            } else if key == term::KEY_RIGHT {
-                                if !core::collides(board, kind, rot, cx + 1i64, cy) {
-                                    cx = cx + 1i64;
-                                }
-                                acted = true;
-                            } else if key == term::KEY_UP || key == term::KEY_ROT {
-                                let packed: u64 = try_rotate(board, kind, rot, cx, cy);
-                                if packed >= 20u64 {
-                                    rot = packed -% 20u64;
-                                    cx = cx + 1i64;
-                                } else if packed >= 10u64 {
-                                    rot = packed -% 10u64;
-                                    cx = cx - 1i64;
-                                } else {
-                                    rot = packed;
-                                }
-                                acted = true;
-                            } else if key == term::KEY_DOWN {
-                                if !core::collides(board, kind, rot, cx, cy + 1i64) {
-                                    cy = cy + 1i64;
-                                    score = score +% 1u64;
-                                }
-                                acted = true;
-                            } else if key == term::KEY_DROP {
-                                while !core::collides(board, kind, rot, cx, cy + 1i64) {
-                                    cy = cy + 1i64;
-                                    score = score +% 2u64;
-                                }
-                                falling = false;
-                                acted = true;
+                        // Resuming starts a fresh tick instead of dropping the piece at once.
+                        continue;
+                    } else if key == term::KEY_PAUSE {
+                        paused = true;
+                    } else {
+                        if key == term::KEY_LEFT {
+                            if !core::collides(board, kind, rot, cx - 1i64, cy) {
+                                cx = cx - 1i64;
                             }
+                        } else if key == term::KEY_RIGHT {
+                            if !core::collides(board, kind, rot, cx + 1i64, cy) {
+                                cx = cx + 1i64;
+                            }
+                        } else if key == term::KEY_UP || key == term::KEY_ROT {
+                            let packed: u64 = try_rotate(board, kind, rot, cx, cy);
+                            if packed >= 20u64 {
+                                rot = packed -% 20u64;
+                                cx = cx + 1i64;
+                            } else if packed >= 10u64 {
+                                rot = packed -% 10u64;
+                                cx = cx - 1i64;
+                            } else {
+                                rot = packed;
+                            }
+                        } else if key == term::KEY_DOWN {
+                            if !core::collides(board, kind, rot, cx, cy + 1i64) {
+                                cy = cy + 1i64;
+                                score = score +% 1u64;
+                            }
+                        } else if key == term::KEY_DROP {
+                            while !core::collides(board, kind, rot, cx, cy + 1i64) {
+                                cy = cy + 1i64;
+                                score = score +% 2u64;
+                            }
+                            falling = false;
                         }
                     }
-
                     if quit {
                         break;
                     }
@@ -363,6 +382,7 @@ fn main() -> u64 effect(io) {
                             cy = cy + 1i64;
                         }
                     }
+                    next_ms = term::now_ms() +% tick_ms;
                 }
 
                 if quit {
@@ -388,16 +408,18 @@ fn main() -> u64 effect(io) {
                  "GAME OVER  R restart  Q quit       \n");
             let mut waiting: bool = true;
             while waiting && !quit {
-                let key: u64 = term::poll_key(kbuf);
+                let key: u64 = term::wait_key(kbuf);
                 if key == term::KEY_QUIT {
                     quit = true;
-                    waiting = false;
                 } else if key == term::KEY_RESTART || key == term::KEY_CONFIRM {
                     waiting = false;
                 }
             }
         }
 
+        if keys {
+            let _raw_off: i64 = term::raw_mode(false);
+        }
         let _show: i64 = os::stdout_write("\x1b[?25h\n");
     }
     return 0u64;

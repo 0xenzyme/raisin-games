@@ -8,29 +8,36 @@
 | --- | --- |
 | `snake_core.rsn` | 移动、转向、食物、碰撞 |
 | `snake.rsn` | 渲染和可玩主循环 |
-| `selftest.rsn` | 原生自测，返回码 0 表示通过 |
+
+共享终端读写在 [`../common/term.rsn`](../common/term.rsn)。
 
 ## 构建
 
+在仓库根目录执行：
+
 ```bash
-cd /path/to/raisin-games/raisin
-export RAISIN=$PWD/targets/x86_backend/raisin_x86/target/release/raisin
-$RAISIN test /path/to/raisin-games/snake/snake.rsn
-$RAISIN build /path/to/raisin-games/snake/snake.rsn -o /tmp/snake --cpu scalar
-$RAISIN build /path/to/raisin-games/snake/selftest.rsn -o /tmp/snake_selftest --cpu scalar
+export RAISIN=/path/to/raisin/targets/x86_backend/raisin_x86/target/release/raisin
+$RAISIN test snake/snake.rsn
+$RAISIN build snake/snake.rsn -o /tmp/snake --cpu scalar
 ```
 
 ## 运行
 
+生成的是 Linux x86-64 ELF。可玩模式需要终端：
+
 ```bash
-/path/to/raisin-games/scripts/play.sh /tmp/snake
-/path/to/raisin-games/scripts/play.sh /tmp/snake 8     # 更快
+scripts/play.sh /tmp/snake
+scripts/play.sh /tmp/snake 80    # 每步间隔，单位毫秒（默认 120）
 ```
 
-WASD 或方向键移动，不能直接反向。P 暂停，R 重开，Q 退出。
+WASD 或方向键移动，不能直接反向。P 暂停，R 重开，Q 或 Esc 退出。
+
+游戏自己把终端切到 raw 模式，退出时恢复；`scripts/play.sh` 在游戏被打断时兜底。stdin 不是终端时，游戏直接退出并提示。
 
 ## 测试
 
 ```bash
-/tmp/snake_selftest; echo exit=$?    # 期望 0
+$RAISIN test snake/snake.rsn
 ```
+
+退出码非零即有测试失败。

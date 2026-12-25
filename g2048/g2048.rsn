@@ -1,8 +1,8 @@
 // Raisin (.rsn) 2048 — playable terminal game.
 //
 // Usage:
-//   raisin build ../g2048/g2048.rsn -o /tmp/g2048 --cpu scalar
-//   ../scripts/play.sh /tmp/g2048
+//   raisin build g2048/g2048.rsn -o /tmp/g2048 --cpu scalar
+//   scripts/play.sh /tmp/g2048
 
 module raisin_g2048;
 
@@ -11,38 +11,38 @@ import ./g2048_core as core;
 import ../common/term as term;
 
 @verify(checked)
-fn put_tile(out: inout MutSlice<u8>, pos: u64, v: u64) -> u64 effect(pure) {
-    let mut p: u64 = pos;
+fn put_tile(out: inout MutSlice<u8>, pos: inout u64, v: u64) -> void effect(pure) {
     if v == 0u64 {
-        return term::put_bytes(out, p, "   .");
+        term::put_bytes(out, pos, "   .");
+    } else {
+        if v < 10u64 {
+            term::put_bytes(out, pos, "   ");
+        } else if v < 100u64 {
+            term::put_bytes(out, pos, "  ");
+        } else if v < 1000u64 {
+            term::put_bytes(out, pos, " ");
+        }
+        term::put_u64(out, pos, v);
     }
-    if v < 10u64 {
-        p = term::put_bytes(out, p, "   ");
-    } else if v < 100u64 {
-        p = term::put_bytes(out, p, "  ");
-    } else if v < 1000u64 {
-        p = term::put_bytes(out, p, " ");
-    }
-    return term::put_u64(out, p, v);
 }
 
 @verify(checked)
 fn render(out: inout MutSlice<u8>, board: MutSlice<u64>, score: u64, status: Slice<u8>) -> u64 effect(pure) {
     let mut pos: u64 = 0u64;
-    pos = term::put_bytes(out, pos, "\x1b[HRAISIN 2048  score=");
-    pos = term::put_u64(out, pos, score);
-    pos = term::put_bytes(out, pos, "  best=");
-    pos = term::put_u64(out, pos, core::max_tile(board));
-    pos = term::put_bytes(out, pos, "        \n+-----------------+\n");
+    term::put_bytes(out, pos, "\x1b[HRAISIN 2048  score=");
+    term::put_u64(out, pos, score);
+    term::put_bytes(out, pos, "  best=");
+    term::put_u64(out, pos, core::max_tile(board));
+    term::put_bytes(out, pos, "        \n+-----------------+\n");
     for y in 0..core::G_SIDE {
-        pos = term::put_bytes(out, pos, "|");
+        term::put_bytes(out, pos, "|");
         for x in 0..core::G_SIDE {
-            pos = put_tile(out, pos, board[core::idx(x, y)]);
+            put_tile(out, pos, board[core::idx(x, y)]);
         }
-        pos = term::put_bytes(out, pos, " |\n");
+        term::put_bytes(out, pos, " |\n");
     }
-    pos = term::put_bytes(out, pos, "+-----------------+\n");
-    pos = term::put_bytes(out, pos, status);
+    term::put_bytes(out, pos, "+-----------------+\n");
+    term::put_bytes(out, pos, status);
     return pos;
 }
 
@@ -67,10 +67,14 @@ fn main() -> u64 effect(io) {
         let board: MutSlice<u64> = mem.alloc_slice::<u64>(core::G_CELLS);
         let scratch: MutSlice<u64> = mem.alloc_slice::<u64>(core::G_CELLS);
         let frame: MutSlice<u8> = mem.alloc_slice::<u8>(4096u64);
-        let tbuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
         let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
 
-        let mut seed: u64 = term::uptime_cs(tbuf) +% 1u64;
+        if term::raw_mode(true) != 0i64 {
+            let _e: i64 = os::stderr_write("2048: needs a terminal on stdin, e.g. scripts/play.sh /tmp/g2048\n");
+            return 2u64;
+        }
+        let mut seed: u64 = term::random_seed(rnd);
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
         let mut quit: bool = false;
 
@@ -90,13 +94,13 @@ fn main() -> u64 effect(io) {
                 } else {
                     draw(frame, board, score, "WASD/arrows slide  R restart  Q quit\n");
                 }
+                // Turn-based: block until the next key instead of spinning.
                 let mut waiting: bool = true;
                 let mut dir: u64 = 0u64;
                 while waiting && !quit {
-                    let key: u64 = term::poll_key(kbuf);
+                    let key: u64 = term::wait_key(kbuf);
                     if key == term::KEY_QUIT {
                         quit = true;
-                        waiting = false;
                     } else if key == term::KEY_RESTART {
                         over = true;
                         waiting = false;
@@ -131,16 +135,16 @@ fn main() -> u64 effect(io) {
                 draw(frame, board, score, "GAME OVER  R restart  Q quit       \n");
                 let mut waiting2: bool = true;
                 while waiting2 && !quit {
-                    let key2: u64 = term::poll_key(kbuf);
+                    let key2: u64 = term::wait_key(kbuf);
                     if key2 == term::KEY_QUIT {
                         quit = true;
-                        waiting2 = false;
                     } else if key2 == term::KEY_RESTART || key2 == term::KEY_CONFIRM {
                         waiting2 = false;
                     }
                 }
             }
         }
+        let _raw_off: i64 = term::raw_mode(false);
         let _show: i64 = os::stdout_write("\x1b[?25h\n");
     }
     return 0u64;
