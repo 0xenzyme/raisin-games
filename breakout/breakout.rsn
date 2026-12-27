@@ -1,0 +1,666 @@
+// Raisin (.rsn) Breakout — playable terminal game.
+//
+// Usage:
+//   raisin build breakout/breakout.rsn -o /tmp/breakout --cpu avx2
+//   scripts/play.sh /tmp/breakout [play|demo|sim] [level 1-3] [frames]
+//
+// The bricks and the sparks are arrays of floats that the game walks eight at a time
+// with SIMD, so the binary needs AVX2.
+//
+// `demo` lets the paddle follow the ball, for the number of frames given (600 by
+// default), then exits. `sim` does the same without a terminal or a screen, prints
+// what happened, and exits 0 when nothing went wrong.
+
+module raisin_breakout;
+
+import stdlib::os;
+import stdlib::str;
+import stdlib::option;
+import ./breakout_core as core;
+import ../common/term as term;
+
+// Where a round stands.
+const PLAY: u64 = 0u64;
+const PAUSED: u64 = 1u64;
+const CLEARED: u64 = 2u64;
+const OVER: u64 = 3u64;
+
+// Frames a second, in milliseconds.
+const FRAME_MS: u64 = 20u64;
+
+// Sparks for a brick that is hit and stands.
+const TAP: u64 = 6u64;
+
+// Frames a demo or a sim runs for when no number is given.
+const DEMO_FRAMES: u64 = 600u64;
+
+// A positive command line argument; None when it is absent or malformed.
+@verify(checked)
+fn arg_u64(idx: u64, abuf: inout MutSlice<u8>) -> Option<u64> effect(io) {
+    if os::arg_count() <= idx {
+        return Option::<u64>::None;
+    }
+    let n: i64 = os::arg_copy(idx, abuf);
+    if n <= 0i64 {
+        return Option::<u64>::None;
+    }
+    let v: i64 = str::str_parse_u64(abuf[0..(n as u64)]);
+    if v <= 0i64 {
+        return Option::<u64>::None;
+    }
+    return Option::<u64>::Some(v as u64);
+}
+
+// The first byte of argument `idx`: 0 when there is none.
+@verify(checked)
+fn arg_byte(idx: u64, abuf: inout MutSlice<u8>) -> u8 effect(io) {
+    if os::arg_count() <= idx {
+        return 0u8;
+    }
+    let n: i64 = os::arg_copy(idx, abuf);
+    if n <= 0i64 {
+        return 0u8;
+    }
+    return abuf[0];
+}
+
+fn brick_glyph(hits: u8) -> u8 effect(pure) {
+    if hits == core::STEEL {
+        return b'@';
+    }
+    if hits >= 3u8 {
+        return b'#';
+    }
+    if hits == 2u8 {
+        return b'%';
+    }
+    return b'+';
+}
+
+// A spark shows its age: a star when new, a dot when about to fade.
+fn spark_glyph(life: f32) -> u8 effect(pure) {
+    if life > 0.55f32 {
+        return b'*';
+    }
+    if life > 0.3f32 {
+        return b'o';
+    }
+    return b'.';
+}
+
+// The cell of a height: heights are counted in half-rows.
+@verify(checked)
+fn row_of(y: f32) -> u64 effect(pure) {
+    return core::cell_of(y * 0.5f32, core::FIELD_H);
+}
+
+// The cell after the last one a coordinate covers. `cell_of` clamps into the field,
+// which would cut the last column off a brick that ends at the right wall.
+fn end_cell(x: f32, n: u64) -> u64 effect(pure) {
+    if x < 0.0f32 {
+        return 0u64;
+    }
+    if x >= (n as f32) {
+        return n;
+    }
+    return x as u64;
+}
+
+// The field, a cell per byte: FIELD_W columns, FIELD_H rows.
+@verify(checked)
+fn draw_field(grid: inout MutSlice<u8>, ball: core::Ball, paddle: core::Paddle,
+              x0: Slice<f32>, x1: Slice<f32>, y0: Slice<f32>, y1: Slice<f32>, hp: Slice<u8>,
+              ppx: Slice<f32>, ppy: Slice<f32>, plife: Slice<f32>, popups: Table<core::Popup>) -> void effect(pure)
+    requires(grid.len >= core::FIELD_W * core::FIELD_H)
+    requires(x0.len >= core::BRICKS)
+    requires(x1.len >= core::BRICKS)
+    requires(y0.len >= core::BRICKS)
+    requires(y1.len >= core::BRICKS)
+    requires(hp.len >= core::BRICKS)
+    requires(ppx.len >= core::PARTICLES)
+    requires(ppy.len >= core::PARTICLES)
+    requires(plife.len >= core::PARTICLES)
+    requires(popups.len >= core::POPUPS)
+{
+    for i in 0..(core::FIELD_W * core::FIELD_H) {
+        grid[i] = b' ';
+    }
+    // The bricks, each a block of cells; the glyph says how many hits it takes.
+    for s in 0..core::BRICKS {
+        let hits: u8 = hp[s];
+        if hits > 0u8 {
+            let g: u8 = brick_glyph(hits);
+            let c0: u64 = core::cell_of(x0[s], core::FIELD_W);
+            let c1: u64 = end_cell(x1[s], core::FIELD_W);
+            let r0: u64 = row_of(y0[s]);
+            let r1: u64 = end_cell(y0[s] * 0.5f32 + (y1[s] - y0[s]) * 0.5f32, core::FIELD_H);
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    grid[r * core::FIELD_W + c] = g;
+                }
+            }
+        }
+    }
+    // The sparks.
+    for i in 0..core::PARTICLES {
+        let life: f32 = plife[i];
+        if life > 0.0f32 {
+            let at: u64 = row_of(ppy[i]) * core::FIELD_W + core::cell_of(ppx[i], core::FIELD_W);
+            grid[at] = spark_glyph(life);
+        }
+    }
+    // The score popups: a plus and the number, kept inside the field.
+    for i in 0..core::POPUPS {
+        if popups[i].life > 0.0f32 {
+            let r: u64 = row_of(popups[i].y);
+            let mut c: u64 = core::cell_of(popups[i].x, core::FIELD_W);
+            if c > core::FIELD_W - 4u64 {
+                c = core::FIELD_W - 4u64;
+            }
+            grid[r * core::FIELD_W + c] = b'+';
+            c = c +% 1u64;
+            let v: u64 = popups[i].value;
+            if v >= 100u64 {
+                grid[r * core::FIELD_W + c] = b'1';
+                c = c +% 1u64;
+            }
+            if v >= 10u64 {
+                grid[r * core::FIELD_W + c] = b'0' +% ((v / 10u64) as u8);
+                c = c +% 1u64;
+            }
+            grid[r * core::FIELD_W + c] = b'0' +% ((v % 10u64) as u8);
+        }
+    }
+    // The paddle: a bracketed bar one cell tall.
+    let prow: u64 = row_of(core::PADDLE_Y);
+    let pc: u64 = core::cell_of(paddle.x, core::FIELD_W);
+    grid[prow * core::FIELD_W + pc] = b'(';
+    for k in 1u64..9u64 {
+        grid[prow * core::FIELD_W + pc + k] = b'=';
+    }
+    grid[prow * core::FIELD_W + pc + 9u64] = b')';
+    // The ball, last so that it shows over the sparks.
+    let bat: u64 = row_of(ball.y) * core::FIELD_W + core::cell_of(ball.x, core::FIELD_W);
+    grid[bat] = b'O';
+}
+
+// The whole screen: the field between walls, then the tally and the keys.
+@verify(checked)
+fn render(out: inout MutSlice<u8>, grid: inout MutSlice<u8>, ball: core::Ball, paddle: core::Paddle,
+          x0: Slice<f32>, x1: Slice<f32>, y0: Slice<f32>, y1: Slice<f32>, hp: Slice<u8>,
+          ppx: Slice<f32>, ppy: Slice<f32>, plife: Slice<f32>, popups: Table<core::Popup>,
+          tally: core::Tally, state: u64, demo: bool) -> u64 effect(pure)
+    requires(grid.len >= core::FIELD_W * core::FIELD_H)
+    requires(x0.len >= core::BRICKS)
+    requires(x1.len >= core::BRICKS)
+    requires(y0.len >= core::BRICKS)
+    requires(y1.len >= core::BRICKS)
+    requires(hp.len >= core::BRICKS)
+    requires(ppx.len >= core::PARTICLES)
+    requires(ppy.len >= core::PARTICLES)
+    requires(plife.len >= core::PARTICLES)
+    requires(popups.len >= core::POPUPS)
+{
+    draw_field(grid, ball, paddle, x0, x1, y0, y1, hp, ppx, ppy, plife, popups);
+    let mut pos: u64 = 0u64;
+    term::put_bytes(out, pos, "\x1b[H+");
+    for _c in 0..core::FIELD_W {
+        out[pos] = b'-';
+        pos = pos +% 1u64;
+    }
+    term::put_bytes(out, pos, "+\x1b[K\n");
+    for r in 0..core::FIELD_H {
+        out[pos] = b'|';
+        pos = pos +% 1u64;
+        let start: u64 = r * core::FIELD_W;
+        term::put_bytes(out, pos, grid[start..(start + core::FIELD_W)]);
+        term::put_bytes(out, pos, "|\x1b[K\n");
+    }
+    term::put_bytes(out, pos, "+");
+    for _c in 0..core::FIELD_W {
+        out[pos] = b'-';
+        pos = pos +% 1u64;
+    }
+    term::put_bytes(out, pos, "+\x1b[K\n\n");
+    term::put_bytes(out, pos, "  Score ");
+    term::put_u64(out, pos, tally.score);
+    term::put_bytes(out, pos, "   Lives ");
+    if tally.lives == 0u64 {
+        out[pos] = b'-';
+        pos = pos +% 1u64;
+    }
+    for _l in 0..tally.lives {
+        out[pos] = b'O';
+        pos = pos +% 1u64;
+    }
+    term::put_bytes(out, pos, "   Level ");
+    term::put_u64(out, pos, tally.level);
+    term::put_bytes(out, pos, "   Bricks ");
+    term::put_u64(out, pos, tally.left);
+    term::put_bytes(out, pos, "\x1b[K\n\n");
+    if state == PAUSED {
+        term::put_bytes(out, pos, "  PAUSED   P resume   R restart   Q quit");
+    } else if state == CLEARED {
+        term::put_bytes(out, pos, "  LEVEL CLEARED   N or Enter next level   R again   Q quit");
+    } else if state == OVER {
+        term::put_bytes(out, pos, "  GAME OVER   R again   Q quit");
+    } else if demo {
+        term::put_bytes(out, pos, "  The game plays itself.   Q quit");
+    } else {
+        if ball.stuck {
+            term::put_bytes(out, pos, "  Left/Right or A/D move   Space launch   P pause   R restart   N next level   Q quit");
+        } else {
+            term::put_bytes(out, pos, "  Left/Right or A/D move   P pause   R restart   N next level   Q quit");
+        }
+    }
+    term::put_bytes(out, pos, "\x1b[K\n");
+    return pos;
+}
+
+@verify(checked)
+fn draw(frame: inout MutSlice<u8>, grid: inout MutSlice<u8>, ball: core::Ball, paddle: core::Paddle,
+        x0: Slice<f32>, x1: Slice<f32>, y0: Slice<f32>, y1: Slice<f32>, hp: Slice<u8>,
+        ppx: Slice<f32>, ppy: Slice<f32>, plife: Slice<f32>, popups: Table<core::Popup>,
+        tally: core::Tally, state: u64, demo: bool) -> void effect(io)
+    requires(grid.len >= core::FIELD_W * core::FIELD_H)
+    requires(x0.len >= core::BRICKS)
+    requires(x1.len >= core::BRICKS)
+    requires(y0.len >= core::BRICKS)
+    requires(y1.len >= core::BRICKS)
+    requires(hp.len >= core::BRICKS)
+    requires(ppx.len >= core::PARTICLES)
+    requires(ppy.len >= core::PARTICLES)
+    requires(plife.len >= core::PARTICLES)
+    requires(popups.len >= core::POPUPS)
+{
+    let flen: u64 = render(frame, grid, ball, paddle, x0, x1, y0, y1, hp, ppx, ppy, plife, popups, tally, state, demo);
+    let _w: i64 = os::stdout_write(frame[0..flen]);
+}
+
+// The tally and the bricks of level `level`, which counts on past the last one and
+// wraps around.
+@verify(checked)
+fn start_level(level: u64, x0: inout MutSlice<f32>, x1: inout MutSlice<f32>,
+               y0: inout MutSlice<f32>, y1: inout MutSlice<f32>, hp: inout MutSlice<u8>,
+               most: inout MutSlice<u8>, tally: inout core::Tally) -> void effect(pure)
+    requires(level > 0u64)
+    requires(x0.len >= core::BRICK_CAP)
+    requires(x1.len == x0.len)
+    requires(y0.len == x0.len)
+    requires(y1.len == x0.len)
+    requires(hp.len >= x0.len)
+    requires(most.len >= x0.len)
+{
+    let which: u64 = ((level - 1u64) % core::LEVEL_COUNT) + 1u64;
+    tally.level = level;
+    tally.left = 0u64;
+    // The level text is a string constant and the rest is arena memory, but a slice
+    // that a function returns may alias anything as far as the checker knows.
+    let text: Slice<u8> = core::level_text(which);
+    disjoint_check(text, x0);
+    disjoint_check(text, x1);
+    disjoint_check(text, y0);
+    disjoint_check(text, y1);
+    disjoint_check(text, hp);
+    disjoint_check(text, most);
+    core::load_level(text, x0, x1, y0, y1, hp, most, tally);
+}
+
+// Whether `text` occurs in the first `n` bytes of `out`.
+@verify(checked)
+fn find_text(out: Slice<u8>, n: u64, text: Slice<u8>) -> bool effect(pure) {
+    let mut at: u64 = 0u64;
+    while at + text.len <= n {
+        let mut same: bool = true;
+        for i in 0..text.len {
+            if out[at + i] != text[i] {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+        at = at +% 1u64;
+    }
+    return false;
+}
+
+@verify(checked)
+@test
+fn test_the_screen_shows_the_field() -> u64 effect(pure) {
+    arena mem(131072u64) {
+        let grid: MutSlice<u8> = mem.alloc_slice::<u8>(core::FIELD_W * core::FIELD_H);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let hp: MutSlice<u8> = mem.alloc_slice::<u8>(core::BRICK_CAP);
+        let most: MutSlice<u8> = mem.alloc_slice::<u8>(core::BRICK_CAP);
+        let ppx: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let ppy: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let plife: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let popups: Table<core::Popup> = mem.alloc_table::<core::Popup>(core::POPUPS);
+        let mut tally: core::Tally = core::Tally { score: 0u64, lives: core::LIVES, left: 0u64, level: 1u64 };
+        start_level(1u64, x0, x1, y0, y1, hp, most, tally);
+        for i in 0..core::PARTICLES {
+            plife[i] = 0.0f32;
+        }
+        for i in 0..core::POPUPS {
+            popups[i].life = 0.0f32;
+        }
+        // One fresh spark and one fading, a popup for 30 points, a resting ball low in
+        // the field, the paddle on the left.
+        ppx[0] = 5.0f32;
+        ppy[0] = 20.0f32;
+        plife[0] = 0.6f32;
+        ppx[1] = 6.5f32;
+        ppy[1] = 21.0f32;
+        plife[1] = 0.1f32;
+        core::spawn_popup(popups, 20.0f32, 20.0f32, 30u64);
+        let paddle: core::Paddle = core::Paddle { x: 10.0f32 };
+        let ball: core::Ball = core::Ball { x: 12.4f32, y: 30.0f32, vx: 0.0f32, vy: 0.0f32, stuck: true };
+        let n: u64 = render(out, grid, ball, paddle, x0, x1, y0, y1, hp, ppx, ppy, plife, popups, tally, PLAY, false);
+        if n == 0u64 || n > out.len { return 1u64; }
+        // Row 1 of the field is y 4..8: brick 9 covers cells 8..15 of rows 2 and 3.
+        if grid[2u64 * core::FIELD_W + 8u64] != b'+' || grid[3u64 * core::FIELD_W + 15u64] != b'+' { return 2u64; }
+        // The two-hit bricks of row 2 are drawn as %.
+        if grid[4u64 * core::FIELD_W + 18u64] != b'%' || grid[5u64 * core::FIELD_W + 21u64] != b'%' { return 3u64; }
+        // Row 0 of the field is empty.
+        if grid[0u64 * core::FIELD_W + 8u64] != b' ' || grid[1u64 * core::FIELD_W + 30u64] != b' ' { return 4u64; }
+        if grid[10u64 * core::FIELD_W + 5u64] != b'*' || grid[10u64 * core::FIELD_W + 6u64] != b'.' { return 5u64; }
+        if grid[10u64 * core::FIELD_W + 20u64] != b'+' || grid[10u64 * core::FIELD_W + 21u64] != b'3' || grid[10u64 * core::FIELD_W + 22u64] != b'0' { return 6u64; }
+        if grid[15u64 * core::FIELD_W + 12u64] != b'O' { return 7u64; }
+        if grid[20u64 * core::FIELD_W + 10u64] != b'(' || grid[20u64 * core::FIELD_W + 11u64] != b'=' || grid[20u64 * core::FIELD_W + 18u64] != b'=' || grid[20u64 * core::FIELD_W + 19u64] != b')' { return 8u64; }
+        if grid[20u64 * core::FIELD_W + 9u64] != b' ' || grid[20u64 * core::FIELD_W + 20u64] != b' ' { return 9u64; }
+        // The frame: the cursor comes home, then a wall, the 22 rows between `|`s, a
+        // wall, the tally and the keys. The first line is FIELD_W + 9 bytes with the
+        // escape, a row of the field FIELD_W + 6.
+        if out[0] != 27u8 || out[1] != b'[' || out[2] != b'H' || out[3] != b'+' { return 10u64; }
+        if out[4u64] != b'-' || out[4u64 + core::FIELD_W] != b'+' { return 11u64; }
+        let top: u64 = core::FIELD_W + 9u64;
+        let line: u64 = core::FIELD_W + 6u64;
+        if out[top] != b'|' || out[top + 1u64] != b' ' { return 21u64; }
+        if out[top + core::FIELD_W + 1u64] != b'|' { return 22u64; }
+        // Field row 4, cell 18: a two-hit brick.
+        if out[top + 4u64 * line + 1u64 + 18u64] != b'%' { return 12u64; }
+        if out[top + 15u64 * line + 1u64 + 12u64] != b'O' { return 23u64; }
+        if out[top + 22u64 * line] != b'+' { return 24u64; }
+        if !find_text(out, n, "  Score 0   Lives OOO   Level 1   Bricks 20") { return 13u64; }
+        if !find_text(out, n, "Space launch") { return 25u64; }
+        if out[n -% 1u64] != b'\n' { return 14u64; }
+    }
+    return 0u64;
+}
+
+// Level 2 on the screen: three-hit bricks along the top, steel in the middle, and the
+// right column of bricks up against the right wall.
+@verify(checked)
+@test
+fn test_the_screen_shows_level_two() -> u64 effect(pure) {
+    arena mem(131072u64) {
+        let grid: MutSlice<u8> = mem.alloc_slice::<u8>(core::FIELD_W * core::FIELD_H);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let hp: MutSlice<u8> = mem.alloc_slice::<u8>(core::BRICK_CAP);
+        let most: MutSlice<u8> = mem.alloc_slice::<u8>(core::BRICK_CAP);
+        let ppx: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let ppy: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let plife: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let popups: Table<core::Popup> = mem.alloc_table::<core::Popup>(core::POPUPS);
+        let mut tally: core::Tally = core::Tally { score: 0u64, lives: core::LIVES, left: 0u64, level: 2u64 };
+        start_level(2u64, x0, x1, y0, y1, hp, most, tally);
+        for i in 0..core::PARTICLES {
+            plife[i] = 0.0f32;
+        }
+        for i in 0..core::POPUPS {
+            popups[i].life = 0.0f32;
+        }
+        let paddle: core::Paddle = core::Paddle { x: 10.0f32 };
+        let ball: core::Ball = core::Ball { x: 12.4f32, y: 30.0f32, vx: 0.0f32, vy: 0.0f32, stuck: false };
+        let n: u64 = render(out, grid, ball, paddle, x0, x1, y0, y1, hp, ppx, ppy, plife, popups, tally, PAUSED, false);
+        if n == 0u64 || n > out.len { return 1u64; }
+        // The right column of bricks reaches the right wall; steel is an @.
+        if grid[63u64] != b'#' || grid[core::FIELD_W + 63u64] != b'#' { return 2u64; }
+        if grid[0u64] != b'#' || grid[2u64 * core::FIELD_W] != b'%' || grid[3u64 * core::FIELD_W + 7u64] != b'%' { return 3u64; }
+        if grid[6u64 * core::FIELD_W + 24u64] != b'@' || grid[7u64 * core::FIELD_W + 31u64] != b'@' { return 4u64; }
+        if grid[6u64 * core::FIELD_W + 23u64] != b' ' || grid[6u64 * core::FIELD_W + 40u64] != b' ' || grid[7u64 * core::FIELD_W + 39u64] != b'@' { return 5u64; }
+        if grid[8u64 * core::FIELD_W + 8u64] != b'+' || grid[9u64 * core::FIELD_W + 15u64] != b'+' { return 6u64; }
+        if grid[9u64 * core::FIELD_W + 7u64] != b' ' || grid[10u64 * core::FIELD_W + 8u64] != b' ' { return 10u64; }
+        if !find_text(out, n, "PAUSED") { return 7u64; }
+        if !find_text(out, n, "Bricks 30") { return 8u64; }
+        if !find_text(out, n, "Level 2") { return 9u64; }
+    }
+    return 0u64;
+}
+
+// A level from the command line, kept to 1 or more.
+fn clamp_level(v: u64) -> u64 effect(pure)
+    ensures(result > 0u64)
+{
+    if v < 1u64 {
+        return 1u64;
+    }
+    return v;
+}
+
+// The end of a `sim`: one line with what happened, and whether it went as it should.
+@verify(checked)
+fn sim_report(frame: inout MutSlice<u8>, level: u64, frames: u64, tally: core::Tally, lost: u64, ball: core::Ball) -> bool effect(io) {
+    let mut pos: u64 = 0u64;
+    term::put_bytes(frame, pos, "breakout sim: level ");
+    term::put_u64(frame, pos, level);
+    term::put_bytes(frame, pos, "  frames ");
+    term::put_u64(frame, pos, frames);
+    term::put_bytes(frame, pos, "  score ");
+    term::put_u64(frame, pos, tally.score);
+    term::put_bytes(frame, pos, "  bricks left ");
+    term::put_u64(frame, pos, tally.left);
+    term::put_bytes(frame, pos, "  lost ");
+    term::put_u64(frame, pos, lost);
+    term::put_bytes(frame, pos, "  lives ");
+    term::put_u64(frame, pos, tally.lives);
+    // A paddle that follows the ball loses none, and a few bricks go in this time.
+    let in_field: bool = ball.x >= core::RADIUS && ball.x <= (core::FIELD_W as f32) - core::RADIUS && ball.y >= core::RADIUS;
+    if !in_field {
+        term::put_bytes(frame, pos, "  FAILED: the ball left the field\n");
+        let _w: i64 = os::stdout_write(frame[0..pos]);
+        return false;
+    }
+    if lost > 0u64 || tally.lives != core::LIVES {
+        term::put_bytes(frame, pos, "  FAILED: a ball was lost\n");
+        let _w: i64 = os::stdout_write(frame[0..pos]);
+        return false;
+    }
+    if tally.score == 0u64 {
+        term::put_bytes(frame, pos, "  FAILED: no brick broken\n");
+        let _w: i64 = os::stdout_write(frame[0..pos]);
+        return false;
+    }
+    term::put_bytes(frame, pos, "  ball in field\n");
+    let _w: i64 = os::stdout_write(frame[0..pos]);
+    return true;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(262144u64) {
+        let grid: MutSlice<u8> = mem.alloc_slice::<u8>(core::FIELD_W * core::FIELD_H);
+        let frame: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(core::BRICK_CAP);
+        let hp: MutSlice<u8> = mem.alloc_slice::<u8>(core::BRICK_CAP);
+        let most: MutSlice<u8> = mem.alloc_slice::<u8>(core::BRICK_CAP);
+        let ppx: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let ppy: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let pvx: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let pvy: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let plife: MutSlice<f32> = mem.alloc_slice::<f32>(core::PART_CAP);
+        let popups: Table<core::Popup> = mem.alloc_table::<core::Popup>(core::POPUPS);
+        let depth: MutSlice<f32> = mem.alloc_slice::<f32>(8u64);
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+
+        // play, demo or sim; a level from 1; how long a demo or sim runs.
+        let mode: u8 = arg_byte(1u64, abuf);
+        let demo: bool = mode == b'd';
+        let sim: bool = mode == b's';
+        let first_level: u64 = clamp_level(arg_u64(2u64, abuf).unwrap_or(1u64));
+        let frames: u64 = arg_u64(3u64, abuf).unwrap_or(DEMO_FRAMES);
+        let mut level: u64 = first_level;
+
+        if !sim {
+            if term::raw_mode(true) != 0i64 {
+                let _e: i64 = os::stderr_write("breakout: needs a terminal on stdin, e.g. scripts/play.sh /tmp/breakout\n");
+                return 2u64;
+            }
+            let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+        }
+
+        // A sim is the same every time, so its launches come from a fixed seed.
+        let mut seed: u64 = 42u64;
+        if !sim {
+            seed = term::random_seed(rnd);
+        }
+        let mut quit: bool = false;
+        let mut again: bool = false;
+        let mut sim_failed: bool = false;
+        while !quit {
+            // The level as the core takes it: from 1 on, whatever the command line said.
+            let lv: u64 = clamp_level(level);
+            let mut tally: core::Tally = core::Tally { score: 0u64, lives: core::LIVES, left: 0u64, level: lv };
+            start_level(lv, x0, x1, y0, y1, hp, most, tally);
+            for i in 0..core::PARTICLES {
+                plife[i] = 0.0f32;
+            }
+            for i in 0..core::POPUPS {
+                popups[i].life = 0.0f32;
+            }
+            let mut paddle: core::Paddle = core::Paddle { x: (core::FIELD_W as f32) * 0.5f32 - core::PADDLE_W * 0.5f32 };
+            let mut ball: core::Ball = core::Ball { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, stuck: true };
+            core::rest_ball(ball, paddle);
+            let mut fx: core::Fx = core::Fx { hit: 0u64, broke: 0u64, x: 0.0f32, y: 0.0f32, value: 0u64, lost: 0u64, paddle: 0u64, wall: 0u64 };
+            let mut state: u64 = PLAY;
+            let mut f: u64 = 0u64;
+            let mut lost: u64 = 0u64;
+            again = false;
+            while !quit && !again && state == PLAY || state == PAUSED {
+                if quit || again {
+                    break;
+                }
+                let started: u64 = term::now_ms();
+                if demo || sim {
+                    core::track_ball(paddle, ball, core::TRACK_STEP);
+                }
+                if !sim {
+                    let key: u64 = term::read_key(kbuf, term::ms_until(started +% FRAME_MS, FRAME_MS));
+                    if key == term::KEY_QUIT {
+                        quit = true;
+                    } else if state == PAUSED {
+                        if key == term::KEY_PAUSE {
+                            state = PLAY;
+                        } else if key == term::KEY_RESTART {
+                            again = true;
+                        }
+                    } else if key == term::KEY_PAUSE {
+                        state = PAUSED;
+                    } else if key == term::KEY_RESTART {
+                        again = true;
+                    } else if key == term::KEY_NEXT {
+                        level = level +% 1u64;
+                        again = true;
+                    } else if key == term::KEY_LEFT {
+                        core::move_paddle(paddle, -core::PADDLE_STEP);
+                    } else if key == term::KEY_RIGHT {
+                        core::move_paddle(paddle, core::PADDLE_STEP);
+                    } else if key == term::KEY_DROP || key == term::KEY_CONFIRM {
+                        if ball.stuck {
+                            core::launch(ball, core::level_speed(lv), 4u64 + core::random_below(5u64, seed));
+                        }
+                    }
+                }
+                if state == PLAY {
+                    if demo || sim {
+                        if ball.stuck {
+                            core::launch(ball, core::level_speed(lv), 4u64 + core::random_below(5u64, seed));
+                        }
+                    }
+                    let speed: f32 = core::level_speed(lv);
+                    for _s in 0..core::SUBSTEPS {
+                        core::step_ball(ball, paddle, speed, x0, x1, y0, y1, hp, most, tally, fx, depth);
+                        if fx.lost > 0u64 {
+                            lost = lost +% 1u64;
+                        }
+                        if fx.broke > 0u64 {
+                            core::spawn_burst(fx.x, fx.y, core::BURST, ppx, ppy, pvx, pvy, plife, seed);
+                            core::spawn_popup(popups, fx.x, fx.y, fx.value);
+                        } else if fx.hit > 0u64 {
+                            core::spawn_burst(fx.x, fx.y, TAP, ppx, ppy, pvx, pvy, plife, seed);
+                        }
+                    }
+                    core::move_particles(ppx, ppy, pvx, pvy, plife, core::DT * (core::SUBSTEPS as f32));
+                    core::rise_popups(core::POPUPS, core::DT * (core::SUBSTEPS as f32), popups);
+                    if tally.left == 0u64 {
+                        state = CLEARED;
+                    } else if tally.lives == 0u64 && ball.stuck {
+                        state = OVER;
+                    }
+                }
+                if !sim {
+                    draw(frame, grid, ball, paddle, x0, x1, y0, y1, hp, ppx, ppy, plife, popups, tally, state, demo);
+                }
+                f = f +% 1u64;
+                if (demo || sim) && f >= frames {
+                    break;
+                }
+                if !sim {
+                    let _s: i64 = term::sleep_ms(term::ms_until(started +% FRAME_MS, FRAME_MS));
+                }
+            }
+            if sim {
+                sim_failed = !sim_report(frame, lv, f, tally, lost, ball);
+                break;
+            }
+            if state == CLEARED || state == OVER {
+                if demo {
+                    // The game has shown all it does; its last screen stays.
+                    let _w: i64 = os::stdout_write("\n");
+                    break;
+                }
+                let key: u64 = term::wait_key(kbuf);
+                if key == term::KEY_QUIT {
+                    quit = true;
+                } else if key == term::KEY_NEXT || key == term::KEY_CONFIRM {
+                    if state == CLEARED {
+                        level = level +% 1u64;
+                    }
+                    again = true;
+                } else {
+                    if state == OVER {
+                        level = first_level;
+                    }
+                    again = true;
+                }
+            }
+            if demo {
+                let _w: i64 = os::stdout_write("\x1b[0m\n");
+                break;
+            }
+        }
+
+        if !sim {
+            let _raw_off: i64 = term::raw_mode(false);
+            let _show: i64 = os::stdout_write("\x1b[?25h\n");
+        }
+        if sim_failed {
+            return 1u64;
+        }
+    }
+    return 0u64;
+}

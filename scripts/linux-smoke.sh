@@ -13,9 +13,12 @@ raisin=${RAISIN:-$root/raisin/targets/x86_backend/raisin_x86/target/release/rais
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-for game in tetris snake g2048 minesweeper sokoban wordguess; do
+for game in tetris snake g2048 minesweeper sokoban wordguess sudoku; do
     "$raisin" build "$root/$game/$game.rsn" -o "$out/$game" --cpu scalar
 done
+# Breakout walks its bricks and sparks with SIMD instructions, which only the AVX2
+# target lowers, so it is the one game that needs an AVX2 CPU.
+"$raisin" build "$root/breakout/breakout.rsn" -o "$out/breakout" --cpu avx2
 
 # `play` runs a game in a pty, feeds it keys, and keeps its output in /tmp/<label>.out.
 docker run --rm -i --platform linux/amd64 -v "$out:/work:ro" alpine:3.20 sh -s <<'CONTAINER'
@@ -41,6 +44,16 @@ seen() { # label text
     fi
 }
 
+# Besides exit codes: the text a game showed, or the bytes of a progress file.
+expect() { # label expected actual
+    if [ "$2" = "$3" ]; then
+        echo "ok   $1"
+    else
+        echo "FAIL $1: got '$3', expected '$2'"
+        fail=1
+    fi
+}
+
 play() { # label keys-and-waits [game args...]
     label=$1
     keys=$2
@@ -60,6 +73,18 @@ printf '' | ./wordguess > /dev/null 2>&1; check "wordguess refuses without a ter
 ./wordguess /no-such-list > /dev/null 2>&1 < /dev/null; check "wordguess rejects an unreadable word list - 2" 2 $?
 printf 'hello\nworld\n' > /tmp/badwords
 ./wordguess 1 /tmp/badwords > /dev/null 2>&1 < /dev/null; check "wordguess rejects a list without five-letter words - 2" 2 $?
+printf '' | ./sudoku > /dev/null 2>&1; check "sudoku refuses without a terminal" 2 $?
+./sudoku 1 2 8 > /dev/null 2>&1 < /dev/null; check "sudoku rejects a grid size that is not 4, 9 or 16 - 2" 2 $?
+
+printf '' | ./breakout > /dev/null 2>&1; check "breakout refuses without a terminal" 2 $?
+
+# Breakout's simulation is the game playing itself, without a screen: the paddle
+# follows the ball and must not lose one. The same run gives the same line.
+./breakout sim 1 600 > /tmp/bosim.out 2>&1 < /dev/null; check "breakout sim, level 1" 0 $?
+expect "breakout sim line" "breakout sim: level 1  frames 600  score 50  bricks left 16  lost 0  lives 3  ball in field" "$(cat /tmp/bosim.out)"
+./breakout sim 2 600 > /dev/null 2>&1 < /dev/null; check "breakout sim, level 2" 0 $?
+./breakout sim 3 1200 > /dev/null 2>&1 < /dev/null; check "breakout sim, level 3" 0 $?
+./breakout sim 1 20 > /dev/null 2>&1 < /dev/null; check "breakout sim too short to break a brick - 1" 1 $?
 
 # With a terminal: keys move, pause and quit the games, which restore it on exit.
 play t '( sleep 1; printf "\033[D\033[C\033[A\033[B"; sleep 1; printf "p"; sleep 1; printf "p"; sleep 1; printf "q"; sleep 1 )' tetris
@@ -68,6 +93,15 @@ seen t PAUSED "tetris reached the pause screen"
 
 play d '( sleep 2; printf "q"; sleep 1 )' tetris demo 2000 100
 check "tetris demo stops on q" 0 $?
+
+play bo '( sleep 0.5; printf " "; sleep 1; printf "\033[D\033[DaD"; sleep 1; printf "p"; sleep 0.5; printf "p"; sleep 1; printf "r"; sleep 0.5; printf "n"; sleep 0.5; printf "q"; sleep 0.5 )' breakout play 1
+check "breakout launch, move, pause, resume, restart, next level, quit" 0 $?
+seen bo PAUSED "breakout reached the pause screen"
+seen bo "Level 2" "breakout moved on to level 2"
+seen bo "Score 0   Lives OOO   Level 1   Bricks 20" "breakout showed the level it started with"
+play bod '( sleep 1; printf "q"; sleep 0.5 )' breakout demo 1 2000
+check "breakout demo stops on q" 0 $?
+seen bod "plays itself" "breakout demo says that it plays itself"
 
 play s '( sleep 0.2; printf "p"; sleep 0.6; printf "p"; sleep 2.5; printf "r"; sleep 1; printf "q"; sleep 1 )' snake
 check "snake pause, resume, game over, restart, quit" 0 $?
@@ -106,16 +140,6 @@ check "minesweeper win without a best time file, quit" 0 $?
 play ml '( sleep 0.5; printf "\033[B\033[Df\033[A\033[A\033[C\033[Cf\033[D\033[B \033[D\033[D \033[A\033[A \033[B \033[A\033[C \033[C \033[C \033[A\033[D\033[D\033[D\033[B\033[B\033[B "; sleep 1; printf "rq"; sleep 0.5 )' minesweeper 4 4 5
 check "minesweeper forced loss, flag, restart, quit" 0 $?
 seen ml BOOM "minesweeper hit a mine (all keys of the burst were processed)"
-
-# Besides exit codes: the text a game showed, or the bytes of a progress file.
-expect() { # label expected actual
-    if [ "$2" = "$3" ]; then
-        echo "ok   $1"
-    else
-        echo "FAIL $1: got '$3', expected '$2'"
-        fail=1
-    fi
-}
 
 # The header of the last frame Sokoban drew.
 last_header() { # label
@@ -193,6 +217,28 @@ seen wg3 "GOT IT IN 1" "wordguess built-in puzzle 1 is ABOUT"
 play wg4 '( sleep 0.5; printf "\033"; sleep 0.5 )' wordguess /tmp/words
 check "wordguess random word from a file list, quit" 0 $?
 expect "wordguess numbered the random word" 1 "$(tr -d '\r' < /tmp/wg4.out | grep -ac 'puzzle [1-4] of 4')"
+
+# Sudoku, 4x4, easy puzzle 1: a hint on every cell solves it. The cursor starts in the
+# middle and is moved to the top-left corner first; the edges stop it there. Then a hint
+# and a step right per cell, and at the end of a row a step down and three to the left.
+play su '( sleep 0.5; printf "\033[A\033[A\033[A\033[A\033[D\033[D\033[D\033[D"; sleep 0.3; printf "h\033[Ch\033[Ch\033[Ch\033[C\033[B\033[D\033[D\033[Dh\033[Ch\033[Ch\033[Ch\033[C\033[B\033[D\033[D\033[Dh\033[Ch\033[Ch\033[Ch\033[C\033[B\033[D\033[D\033[Dh\033[Ch\033[Ch\033[Ch\033[C"; sleep 0.5; printf "q"; sleep 0.5 )' sudoku 1 1 4
+check "sudoku 4x4 solved with hints, quit" 0 $?
+seen su "SOLVED in" "sudoku reached the solved screen"
+has su "RAISIN SUDOKU  4x4  easy  puzzle 1" "sudoku showed the grid, the level and the puzzle number"
+# Eight of the sixteen cells were free: that many hints were needed.
+has su "hints 8" "sudoku counted the hints"
+
+# Sudoku, 9x9, hard puzzle 7. The values typed at the middle cell include one that
+# repeats a value of its row, column or box, which turns red.
+play su9 '( sleep 0.5; printf "123456789"; sleep 0.5; printf "p"; sleep 0.6; printf "p"; sleep 0.3; printf "r"; sleep 0.3; printf "n"; sleep 0.5; printf "q"; sleep 0.5 )' sudoku 7 3 9
+check "sudoku 9x9 type, pause, resume, restart, next, quit" 0 $?
+has su9 "$(printf '\033[41;97m')" "sudoku painted a repeating value red"
+seen su9 PAUSED "sudoku reached the pause screen"
+
+# Sudoku, 16x16: the values go up to G, and the grid is made in well under the timeout.
+play su16 '( sleep 0.5; printf "q"; sleep 0.5 )' sudoku 3 1 16
+check "sudoku 16x16 quit" 0 $?
+has su16 "RAISIN SUDOKU  16x16  easy  puzzle 3" "sudoku made a 16x16 puzzle"
 
 exit $fail
 CONTAINER

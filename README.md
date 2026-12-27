@@ -14,6 +14,8 @@
 | Raisin Minesweeper | [`minesweeper/`](minesweeper/) | 可玩的终端扫雷，可记录最佳用时 |
 | Raisin Sokoban | [`sokoban/`](sokoban/) | 可玩的终端推箱子，8 关，可撤销，可记录每关最少步数 |
 | Raisin Word Guess | [`wordguess/`](wordguess/) | 可玩的终端猜单词（Wordle 式），可用自己的词表 |
+| Raisin Sudoku | [`sudoku/`](sudoku/) | 可玩的终端数独，4×4、9×9、16×16，三档难度，每题唯一解 |
+| Raisin Breakout | [`breakout/`](breakout/) | 可玩的终端打砖块，三关；浮点物理，砖块碰撞和火花用 SIMD，需要 AVX2 |
 
 游戏自己会把终端切到 raw 模式；用 [`scripts/play.sh`](scripts/play.sh) 启动，游戏被打断时它会恢复终端。
 

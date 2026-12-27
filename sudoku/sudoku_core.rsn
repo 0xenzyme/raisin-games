@@ -1,0 +1,927 @@
+// Sudoku logic: the grid and its rules, a backtracking search, and puzzle generation.
+// Pure: no rendering, no input, no clock.
+module sudoku_core;
+
+// A grid has size * size cells, size = bn * bn for a box side bn of 2, 3 or 4: 4x4,
+// 9x9 and 16x16. A cell holds 0 when it is empty, else its value 1..=size.
+const MAX_BOX: u64 = 4u64;
+const MAX_SIZE: u64 = MAX_BOX * MAX_BOX;
+const MAX_CELLS: u64 = MAX_SIZE * MAX_SIZE;
+
+// Difficulty levels: the harder, the fewer values a puzzle keeps.
+const EASY: u64 = 1u64;
+const MEDIUM: u64 = 2u64;
+const HARD: u64 = 3u64;
+
+// What `search` returns when it ran out of steps: no count at all.
+const UNKNOWN: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// Steps a search may take when its caller does not care about time.
+const ANY_STEPS: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// The steps one uniqueness check of `dig` may take. Proving that a sparse 16x16 puzzle
+// has one solution can take the search minutes; past this many steps the value simply
+// stays, so the puzzle keeps more values than its target, and generating stays short.
+const DIG_STEPS: u64 = 100000u64;
+
+// splitmix64: the reference outputs from state 0 are asserted in the tests below.
+fn splitmix64(state: inout u64) -> u64 effect(pure) {
+    state = state +% 0x9E3779B97F4A7C15u64;
+    let mut z: u64 = state;
+    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
+    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
+    return z ^ (z >> 31u64);
+}
+
+// A random number below `n`. Advances `state`.
+fn random_below(n: u64, state: inout u64) -> u64 effect(pure)
+    requires(n > 0u64)
+    ensures(result < n)
+{
+    return splitmix64(state) % n;
+}
+
+// The random state puzzle number `number` starts from: the same number, size and
+// level always give the same puzzle.
+fn puzzle_seed(number: u64, size: u64, level: u64) -> u64 effect(pure) {
+    let mut s: u64 = (number *% 0x9E3779B97F4A7C15u64) +% (size *% 0xD1B54A32D192ED03u64)
+        +% (level *% 0x94D049BB133111EBu64);
+    let a: u64 = splitmix64(s);
+    let b: u64 = splitmix64(s);
+    return a ^ (b << 1u64);
+}
+
+// Sets or clears the bit of value `v` in the masks of the row, the column and the box
+// of (r, c). The masks are one u32 per row, column and box; bit v - 1 stands for `v`.
+fn mark(rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+        size: u64, bn: u64, r: u64, c: u64, v: u64, on: bool) -> void effect(pure)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(r < size)
+    requires(c < size)
+    requires(bn > 0u64)
+    requires(v > 0u64)
+    requires(v <= 32u64)
+{
+    let bit: u32 = 1u32 << ((v - 1u64) as u32);
+    if on {
+        rows[r] = rows[r] | bit;
+        cols[c] = cols[c] | bit;
+    } else {
+        rows[r] = rows[r] & ~bit;
+        cols[c] = cols[c] & ~bit;
+    }
+    let b: u64 = (r / bn) *% bn +% (c / bn);
+    // The box table covers the whole grid, so this is never false.
+    if b < boxes.len {
+        if on {
+            boxes[b] = boxes[b] | bit;
+        } else {
+            boxes[b] = boxes[b] & ~bit;
+        }
+    }
+}
+
+// True when value `v` is free at (r, c): not in its row, column or box.
+fn allowed(rows: Slice<u32>, cols: Slice<u32>, boxes: Slice<u32>, size: u64, bn: u64,
+           r: u64, c: u64, v: u64) -> bool effect(pure)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(r < size)
+    requires(c < size)
+    requires(bn > 0u64)
+    requires(v > 0u64)
+    requires(v <= 32u64)
+{
+    let bit: u32 = 1u32 << ((v - 1u64) as u32);
+    if (rows[r] & bit) != 0u32 {
+        return false;
+    }
+    if (cols[c] & bit) != 0u32 {
+        return false;
+    }
+    let b: u64 = (r / bn) *% bn +% (c / bn);
+    // Out of reach counts as taken: the box table covers the whole grid anyway.
+    if b >= boxes.len {
+        return false;
+    }
+    if (boxes[b] & bit) != 0u32 {
+        return false;
+    }
+    return true;
+}
+
+// Searches the free cells of `g` in reading order. The value tried first at a cell is
+// `starts[cell] + 1`, then the ones above it, wrapping past `size`; zero starts give
+// plain ascending order. Returns how many complete grids there are, stopping at
+// `limit`: at the limit `g` holds the last one found, below it there were fewer and
+// `g` is back to its givens. The free cells are emptied first, the masks are rebuilt
+// from the givens. A given outside 1..=size makes the grid unsolvable. After `steps`
+// visits of a cell the count is UNKNOWN, and `g` is left as the search had it.
+//
+// There is no stack: the search walks the free cells forwards and backwards, and a
+// cell remembers what it tried last in its own value.
+fn search(g: inout MutSlice<u8>, fixed: Slice<u8>, starts: Slice<u8>,
+          rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+          size: u64, bn: u64, limit: u64, steps: u64) -> u64 effect(pure)
+    requires(g.len >= size * size)
+    requires(fixed.len == g.len)
+    requires(starts.len == g.len)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(bn > 0u64)
+    requires(limit > 0u64)
+{
+    if size < 2u64 || size > MAX_SIZE {
+        return 0u64;
+    }
+    if size != bn *% bn {
+        return 0u64;
+    }
+    for r in 0..size {
+        rows[r] = 0u32;
+        cols[r] = 0u32;
+        boxes[r] = 0u32;
+    }
+    for r in 0..size {
+        for c in 0..size {
+            let v: u8 = g[r * size + c];
+            if fixed[r * size + c] != 0u8 {
+                // One cast, used for the check and the call: the prover does not tie two
+                // casts of the same value together (raisin#27). A given outside 1..=size makes the
+                // grid unsolvable.
+                let vu: u64 = v as u64;
+                if !(vu > 0u64 && vu <= size) {
+                    return 0u64;
+                }
+                mark(rows, cols, boxes, size, bn, r, c, vu, true);
+            } else {
+                g[r * size + c] = 0u8;
+            }
+        }
+    }
+
+    // Where the search stands: the first free cell in reading order, or past the end
+    // when the givens already fill the grid.
+    let mut rr: u64 = 0u64;
+    let mut cc: u64 = 0u64;
+    let mut found: u64 = 0u64;
+    while rr < size && cc < size && fixed[rr * size + cc] != 0u8 {
+        cc = cc +% 1u64;
+        if cc == size {
+            cc = 0u64;
+            rr = rr +% 1u64;
+        }
+    }
+    // The counters below change under `&&` guards. The prover takes the true branch of
+    // an `&&` in a loop for a loop header and widens what changed there, so a plain
+    // `+ 1u64` or `- 1u64` on them is rejected as a possible overflow; hence `+%`, `-%`
+    // (raisin#32).
+    let mut go: bool = true;
+    let mut left: u64 = steps;
+    while go {
+        if left == 0u64 {
+            return UNKNOWN;
+        }
+        left = left -% 1u64;
+        // Never false. The `&&` below makes the prover treat the joins of these loops as loop
+        // headers and widen what changed there, `size` included; the `% size` further down
+        // needs its range back (raisin#32).
+        if size > MAX_SIZE {
+            return 0u64;
+        }
+        if rr < size && cc < size {
+            // Take back the value this cell tried last, if any.
+            let cur: u8 = g[rr * size + cc];
+            let cu: u64 = cur as u64;
+            // `> 0u64` rather than `!= 0u64`: the prover does not turn the latter into a
+            // positive value for the preconditions of `mark` (raisin#34).
+            if cu > 0u64 && cu <= size {
+                mark(rows, cols, boxes, size, bn, rr, cc, cu, false);
+                g[rr * size + cc] = 0u8;
+            }
+            // How many values the cell tried so far, and which one comes next.
+            let first: u64 = (starts[rr * size + cc] as u64) % size;
+            let mut k: u64 = 0u64;
+            if cu > 0u64 && cu <= size {
+                k = ((cu -% 1u64 +% size -% first) % size) +% 1u64;
+            }
+            let mut placed: bool = false;
+            while k < size {
+                let v: u64 = ((first +% k) % size) + 1u64;
+                if allowed(rows, cols, boxes, size, bn, rr, cc, v) {
+                    g[rr * size + cc] = v as u8;
+                    mark(rows, cols, boxes, size, bn, rr, cc, v, true);
+                    placed = true;
+                    break;
+                }
+                k = k +% 1u64;
+            }
+            if placed {
+                // Onwards, past the givens.
+                cc = cc +% 1u64;
+                if cc == size {
+                    cc = 0u64;
+                    rr = rr +% 1u64;
+                }
+                while rr < size && cc < size && fixed[rr * size + cc] != 0u8 {
+                    cc = cc +% 1u64;
+                    if cc == size {
+                        cc = 0u64;
+                        rr = rr +% 1u64;
+                    }
+                }
+                continue;
+            }
+            // Nothing fits: the free cell before this one tries its next value.
+            if cc > 0u64 {
+                cc = cc -% 1u64;
+            } else if rr > 0u64 {
+                cc = size - 1u64;
+                rr = rr -% 1u64;
+            } else {
+                return found;
+            }
+        } else {
+            // A complete grid.
+            found = found +% 1u64;
+            if found >= limit {
+                return found;
+            }
+            // Look for another one: the last free cell tries its next value.
+            rr = size - 1u64;
+            cc = size - 1u64;
+        }
+        // Back over the givens. The cell this lands on counts: it tries its next value.
+        while rr < size && cc < size && fixed[rr * size + cc] != 0u8 {
+            if cc > 0u64 {
+                cc = cc -% 1u64;
+            } else if rr > 0u64 {
+                cc = size - 1u64;
+                rr = rr -% 1u64;
+            } else {
+                return found;
+            }
+        }
+    }
+    return found;
+}
+
+// Solves `g` in place, trying values in ascending order. True when there is a solution,
+// which `g` then holds. `starts` is scratch.
+fn solve(g: inout MutSlice<u8>, fixed: Slice<u8>, starts: inout MutSlice<u8>,
+         rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+         size: u64, bn: u64) -> bool effect(pure)
+    requires(g.len >= size * size)
+    requires(fixed.len == g.len)
+    requires(starts.len == g.len)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(bn > 0u64)
+    requires(size > 0u64)
+{
+    for i in 0..(size * size) {
+        starts[i] = 0u8;
+    }
+    return search(g, fixed, starts, rows, cols, boxes, size, bn, 1u64, ANY_STEPS) == 1u64;
+}
+
+// How many solutions `g` has, counting up to `limit` in ascending order. `starts` is scratch.
+fn count_solutions(g: inout MutSlice<u8>, fixed: Slice<u8>, starts: inout MutSlice<u8>,
+                   rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+                   size: u64, bn: u64, limit: u64) -> u64 effect(pure)
+    requires(g.len >= size * size)
+    requires(fixed.len == g.len)
+    requires(starts.len == g.len)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(bn > 0u64)
+    requires(size > 0u64)
+{
+    for i in 0..(size * size) {
+        starts[i] = 0u8;
+    }
+    // `> 0u64`, not `!= 0u64`: see `search` (raisin#34).
+    if limit < 1u64 {
+        return 0u64;
+    }
+    return search(g, fixed, starts, rows, cols, boxes, size, bn, limit, ANY_STEPS);
+}
+
+// True when another cell of the same row, column or box holds the value of (r, c).
+fn cell_conflicts(g: Slice<u8>, size: u64, bn: u64, r: u64, c: u64) -> bool effect(pure)
+    requires(g.len >= size * size)
+    requires(r < size)
+    requires(c < size)
+    requires(bn > 0u64)
+{
+    let v: u8 = g[r * size + c];
+    if v == 0u8 {
+        return false;
+    }
+    for k in 0..size {
+        if k != c && g[r * size + k] == v {
+            return true;
+        }
+        if k != r && g[k * size + c] == v {
+            return true;
+        }
+    }
+    // The box: its cells are bn * bn, numbered from its top-left corner.
+    let top: u64 = (r / bn) *% bn;
+    let left: u64 = (c / bn) *% bn;
+    for i in 0..size {
+        let br: u64 = top +% (i / bn);
+        let bc: u64 = left +% (i % bn);
+        if br < size && bc < size && !(br == r && bc == c) && g[br * size + bc] == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when every cell is filled and no value repeats.
+fn is_solved(g: Slice<u8>, size: u64, bn: u64) -> bool effect(pure)
+    requires(g.len >= size * size)
+    requires(bn > 0u64)
+{
+    for r in 0..size {
+        for c in 0..size {
+            if g[r * size + c] == 0u8 {
+                return false;
+            }
+            if cell_conflicts(g, size, bn, r, c) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// How many values a puzzle of `level` keeps: about half the grid for an easy one, a
+// third for a hard one. A 4x4 puzzle is too small for that to make a difference, and a
+// 16x16 one keeps more, since its uniqueness is costly to prove (see DIG_STEPS).
+fn givens_target(size: u64, level: u64) -> u64 effect(pure)
+    requires(size > 0u64)
+    requires(size <= MAX_SIZE)
+{
+    if size <= 4u64 {
+        if level >= HARD {
+            return 4u64;
+        }
+        if level == MEDIUM {
+            return 6u64;
+        }
+        return 8u64;
+    }
+    if size >= 16u64 {
+        if level >= HARD {
+            return 115u64;
+        }
+        if level == MEDIUM {
+            return 130u64;
+        }
+        return 150u64;
+    }
+    let cells: u64 = size * size;
+    if level >= HARD {
+        return cells / 3u64;
+    }
+    if level == MEDIUM {
+        return (cells * 4u64) / 9u64;
+    }
+    return (cells * 5u64) / 9u64;
+}
+
+// Fills the free cells of `g` with a complete grid: `search` from an empty grid whose
+// cells each start at a random value. `fixed` is cleared first. Advances `state`.
+fn fill_grid(g: inout MutSlice<u8>, fixed: inout MutSlice<u8>, starts: inout MutSlice<u8>,
+             rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+             size: u64, bn: u64, state: inout u64) -> bool effect(pure)
+    requires(g.len >= size * size)
+    requires(fixed.len == g.len)
+    requires(starts.len == g.len)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(bn > 0u64)
+    requires(size > 0u64)
+{
+    for r in 0..size {
+        for c in 0..size {
+            fixed[r * size + c] = 0u8;
+            starts[r * size + c] = random_below(size, state) as u8;
+        }
+    }
+    return search(g, fixed, starts, rows, cols, boxes, size, bn, 1u64, ANY_STEPS) == 1u64;
+}
+
+// Removes values from the complete grid `puzzle`, all of whose cells are givens, one
+// at a time in the random order of `order`, as long as the puzzle keeps exactly one
+// solution, until `target` values remain or every cell was tried. A value also stays
+// when proving that takes more than DIG_STEPS. `fixed` ends up marking the values
+// that stay. Returns how many they are. Advances `state`; the other slices are scratch.
+fn dig(puzzle: inout MutSlice<u8>, fixed: inout MutSlice<u8>, order: inout MutSlice<u64>,
+       sg: inout MutSlice<u8>, sfixed: inout MutSlice<u8>, sstarts: inout MutSlice<u8>,
+       rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+       size: u64, bn: u64, target: u64, state: inout u64) -> u64 effect(pure)
+    requires(puzzle.len >= size * size)
+    requires(fixed.len == puzzle.len)
+    requires(order.len == puzzle.len)
+    requires(sg.len == puzzle.len)
+    requires(sfixed.len == puzzle.len)
+    requires(sstarts.len == puzzle.len)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(bn > 0u64)
+    requires(size > 0u64)
+{
+    if size > MAX_SIZE {
+        return 0u64;
+    }
+    let cells: u64 = size * size;
+    // A random order of the cells.
+    for i in 0..cells {
+        order[i] = i;
+        sstarts[i] = 0u8;
+    }
+    // `-%`: the interval of `size * size` is the slice bound's, [0, 2^48] (raisin#33).
+    let mut i: u64 = cells -% 1u64;
+    while i > 0u64 && i < cells {
+        let j: u64 = random_below(i + 1u64, state);
+        let t: u64 = order[i];
+        order[i] = order[j];
+        order[j] = t;
+        i = i - 1u64;
+    }
+    let mut kept: u64 = cells;
+    for k in 0..cells {
+        if kept <= target {
+            break;
+        }
+        let p: u64 = order[k];
+        // Never: the order holds cell numbers.
+        if p >= cells {
+            continue;
+        }
+        let v: u8 = puzzle[p];
+        if v == 0u8 {
+            continue;
+        }
+        puzzle[p] = 0u8;
+        fixed[p] = 0u8;
+        for i in 0..cells {
+            sg[i] = puzzle[i];
+            sfixed[i] = fixed[i];
+        }
+        // Not exactly one solution, so the value stays: a second one appeared, or the
+        // check ran out of steps before it could tell. Either way the puzzle stays unique.
+        if search(sg, sfixed, sstarts, rows, cols, boxes, size, bn, 2u64, DIG_STEPS) != 1u64 {
+            // Another solution appeared: the value stays.
+            puzzle[p] = v;
+            fixed[p] = 1u8;
+        } else {
+            kept = kept - 1u64;
+        }
+    }
+    return kept;
+}
+
+// Makes puzzle `number` of `level`: the puzzle in `puzzle` with `fixed` marking its
+// values, its solution in `solution`. Returns how many values the puzzle gives, or 0
+// when `size` and `bn` do not describe a grid. The other slices are scratch.
+fn generate(puzzle: inout MutSlice<u8>, fixed: inout MutSlice<u8>, solution: inout MutSlice<u8>,
+            order: inout MutSlice<u64>, sg: inout MutSlice<u8>, sfixed: inout MutSlice<u8>,
+            starts: inout MutSlice<u8>, sstarts: inout MutSlice<u8>,
+            rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+            size: u64, bn: u64, level: u64, number: u64) -> u64 effect(pure)
+    requires(puzzle.len >= size * size)
+    requires(fixed.len == puzzle.len)
+    requires(solution.len == puzzle.len)
+    requires(order.len == puzzle.len)
+    requires(sg.len == puzzle.len)
+    requires(sfixed.len == puzzle.len)
+    requires(starts.len == puzzle.len)
+    requires(sstarts.len == puzzle.len)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(bn > 0u64)
+    requires(size > 0u64)
+    requires(number > 0u64)
+{
+    if size > MAX_SIZE {
+        return 0u64;
+    }
+    let mut state: u64 = puzzle_seed(number, size, level);
+    if !fill_grid(solution, fixed, starts, rows, cols, boxes, size, bn, state) {
+        return 0u64;
+    }
+    for i in 0..(size * size) {
+        puzzle[i] = solution[i];
+        fixed[i] = 1u8;
+    }
+    return dig(puzzle, fixed, order, sg, sfixed, sstarts, rows, cols, boxes, size, bn,
+               givens_target(size, level), state);
+}
+
+// How a value is written: `.` for empty, then 1 to 9, then A, B, ... up to the largest
+// grid's; anything else is a question mark.
+fn glyph(v: u64) -> u8 effect(pure) {
+    if v == 0u64 {
+        return b'.';
+    }
+    if v < 10u64 {
+        return ((b'0' as u64) + v) as u8;
+    }
+    if v <= MAX_SIZE {
+        return ((b'A' as u64) + (v - 10u64)) as u8;
+    }
+    return b'?';
+}
+
+// The value a typed character stands for; 0 when it is none. Small letters count as
+// capitals.
+fn value_of_glyph(c: u8) -> u64 effect(pure) {
+    if c >= b'1' && c <= b'9' {
+        return (c - b'0') as u64;
+    }
+    if c >= b'A' && c <= b'G' {
+        return ((c - b'A') as u64) + 10u64;
+    }
+    if c >= b'a' && c <= b'g' {
+        return ((c - b'a') as u64) + 10u64;
+    }
+    return 0u64;
+}
+
+// Reads `text` into `g`, one character per cell in reading order: `0` and `.` leave the
+// cell empty, a digit or a letter is its value. `fixed` marks the cells that got one.
+// Returns false when a character is none of these or its value is above `size`.
+fn load_text(text: Slice<u8>, size: u64, g: inout MutSlice<u8>, fixed: inout MutSlice<u8>) -> bool effect(pure)
+    requires(g.len >= size * size)
+    requires(fixed.len == g.len)
+    requires(text.len == g.len)
+    requires(size <= MAX_SIZE)
+{
+    for i in 0..(size * size) {
+        let c: u8 = text[i];
+        let v: u64 = value_of_glyph(c);
+        if c == b'0' || c == b'.' {
+            g[i] = 0u8;
+            fixed[i] = 0u8;
+        } else if v > 0u64 && v <= size {
+            g[i] = v as u8;
+            fixed[i] = 1u8;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The 9x9 example of the Wikipedia article on Sudoku, and its only solution.
+const EXAMPLE: Slice<u8> = "530070000600195000098000060800060003400803001700020006060000280000419005000080079";
+const EXAMPLE_SOLUTION: Slice<u8> = "534678912672195348198342567859761423426853791713924856961537284287419635345286179";
+
+// A 4x4 puzzle that cannot be completed: the third cell of the first row has no value left.
+const STUCK_4: Slice<u8> = "12........3...4.";
+
+@test
+fn test_search_solves_counts_and_restores() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        let g: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(9u64);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(9u64);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(9u64);
+
+        // The example has exactly one solution, and a count below the limit leaves it as it is.
+        if !load_text(EXAMPLE, 9u64, g, fixed) { return 1u64; }
+        if count_solutions(g, fixed, starts, rows, cols, boxes, 9u64, 3u64, 5u64) != 1u64 { return 2u64; }
+        for i in 0..81u64 {
+            if g[i] != value_of_glyph(EXAMPLE[i]) as u8 { return 3u64; }
+        }
+        // It is the published one.
+        if !solve(g, fixed, starts, rows, cols, boxes, 9u64, 3u64) { return 4u64; }
+        for i in 0..81u64 {
+            if g[i] != value_of_glyph(EXAMPLE_SOLUTION[i]) as u8 { return 5u64; }
+        }
+        if !is_solved(g, 9u64, 3u64) { return 6u64; }
+
+        let g4: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let fixed4: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let starts4: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let rows4: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let cols4: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let boxes4: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+
+        // Givens that cannot be completed: nothing is found and the grid stays as it is.
+        if !load_text(STUCK_4, 4u64, g4, fixed4) { return 7u64; }
+        if solve(g4, fixed4, starts4, rows4, cols4, boxes4, 4u64, 2u64) { return 8u64; }
+        for i in 0..16u64 {
+            if g4[i] != value_of_glyph(STUCK_4[i]) as u8 { return 9u64; }
+        }
+
+        // An empty 4x4 grid has 288 solutions: the count stops at the limit, and the grid
+        // then holds one; below the limit it is back to empty.
+        for i in 0..16u64 {
+            g4[i] = 0u8;
+            fixed4[i] = 0u8;
+        }
+        if count_solutions(g4, fixed4, starts4, rows4, cols4, boxes4, 4u64, 2u64, 5u64) != 5u64 { return 10u64; }
+        if !is_solved(g4, 4u64, 2u64) { return 11u64; }
+        if count_solutions(g4, fixed4, starts4, rows4, cols4, boxes4, 4u64, 2u64, 1000u64) != 288u64 { return 12u64; }
+        for i in 0..16u64 {
+            if g4[i] != 0u8 { return 13u64; }
+        }
+        // A grid that is full already is one solution.
+        if !load_text(EXAMPLE_SOLUTION, 9u64, g, fixed) { return 14u64; }
+        if count_solutions(g, fixed, starts, rows, cols, boxes, 9u64, 3u64, 3u64) != 1u64 { return 15u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_search_starts_where_told() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let g: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        // An empty grid whose every cell tries 2 first: the first solution starts 2 3 4 1.
+        for i in 0..16u64 {
+            g[i] = 0u8;
+            fixed[i] = 0u8;
+            starts[i] = 1u8;
+        }
+        if search(g, fixed, starts, rows, cols, boxes, 4u64, 2u64, 1u64, ANY_STEPS) != 1u64 { return 1u64; }
+        if g[0] != 2u8 || g[1] != 3u8 || g[2] != 4u8 || g[3] != 1u8 { return 2u64; }
+        if !is_solved(g, 4u64, 2u64) { return 3u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_search_stops_at_its_steps() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let g: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        for i in 0..16u64 {
+            g[i] = 0u8;
+            fixed[i] = 0u8;
+            starts[i] = 0u8;
+        }
+        // An empty grid needs one visit per cell: five are not enough, a count is unknown.
+        if search(g, fixed, starts, rows, cols, boxes, 4u64, 2u64, 1u64, 5u64) != UNKNOWN { return 1u64; }
+        if search(g, fixed, starts, rows, cols, boxes, 4u64, 2u64, 1u64, 0u64) != UNKNOWN { return 2u64; }
+        // Enough steps: the count is real again from the grid as it was left.
+        if search(g, fixed, starts, rows, cols, boxes, 4u64, 2u64, 1u64, ANY_STEPS) != 1u64 { return 3u64; }
+        if !is_solved(g, 4u64, 2u64) { return 4u64; }
+        // A puzzle without a solution is found out in one visit.
+        if !load_text(STUCK_4, 4u64, g, fixed) { return 5u64; }
+        if search(g, fixed, starts, rows, cols, boxes, 4u64, 2u64, 1u64, 1u64) != 0u64 { return 6u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_conflicts_and_solved() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let g: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        // The solution: every cell filled, none in conflict.
+        if !load_text(EXAMPLE_SOLUTION, 9u64, g, fixed) { return 1u64; }
+        if !is_solved(g, 9u64, 3u64) { return 2u64; }
+        if cell_conflicts(g, 9u64, 3u64, 4u64, 4u64) { return 3u64; }
+        // An empty cell is neither in conflict nor solved.
+        g[80] = 0u8;
+        if is_solved(g, 9u64, 3u64) { return 4u64; }
+        if cell_conflicts(g, 9u64, 3u64, 8u64, 8u64) { return 5u64; }
+
+        // The same value twice in a row: both cells are in conflict.
+        if !load_text(EXAMPLE_SOLUTION, 9u64, g, fixed) { return 6u64; }
+        g[1] = g[0];
+        if !cell_conflicts(g, 9u64, 3u64, 0u64, 1u64) || !cell_conflicts(g, 9u64, 3u64, 0u64, 0u64) { return 7u64; }
+        if is_solved(g, 9u64, 3u64) { return 8u64; }
+        // Twice in a column.
+        if !load_text(EXAMPLE_SOLUTION, 9u64, g, fixed) { return 9u64; }
+        g[10] = g[1];
+        if !cell_conflicts(g, 9u64, 3u64, 1u64, 1u64) || !cell_conflicts(g, 9u64, 3u64, 0u64, 1u64) { return 10u64; }
+        // Twice in a box, in neither the same row nor the same column.
+        if !load_text(EXAMPLE_SOLUTION, 9u64, g, fixed) { return 11u64; }
+        g[10] = g[0];
+        if !cell_conflicts(g, 9u64, 3u64, 1u64, 1u64) || !cell_conflicts(g, 9u64, 3u64, 0u64, 0u64) { return 12u64; }
+        // The same value far away, in another box, is fine: (7, 8) is a 5 too.
+        if g[71] != g[0] { return 14u64; }
+        if cell_conflicts(g, 9u64, 3u64, 7u64, 8u64) { return 15u64; }
+    }
+    return 0u64;
+}
+
+// Checks one generated puzzle. Returns 0, or a code saying what is wrong. `kept` has to
+// lie in [least, most]: the digging stops at its target, or earlier where no further value
+// can go without a second solution appearing or the check running out of steps.
+fn check_puzzle(puzzle: inout MutSlice<u8>, fixed: Slice<u8>, solution: Slice<u8>, starts: inout MutSlice<u8>,
+                rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+                size: u64, bn: u64, kept: u64, least: u64, most: u64) -> u64 effect(pure)
+    requires(puzzle.len >= size * size)
+    requires(fixed.len == puzzle.len)
+    requires(solution.len == puzzle.len)
+    requires(starts.len == puzzle.len)
+    requires(rows.len >= size)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+    requires(bn > 0u64)
+    requires(size > 0u64)
+    requires(size <= MAX_SIZE)
+{
+    if kept < least || kept > most { return 1u64; }
+    let mut given: u64 = 0u64;
+    for i in 0..(size * size) {
+        if fixed[i] != 0u8 {
+            // A given agrees with the solution.
+            if puzzle[i] == 0u8 || puzzle[i] != solution[i] { return 2u64; }
+            given = given +% 1u64;
+        } else if puzzle[i] != 0u8 {
+            return 3u64;
+        }
+    }
+    if given != kept { return 4u64; }
+    if !is_solved(solution, size, bn) { return 5u64; }
+    // Exactly one solution, and solving finds it: the one the puzzle was dug from.
+    if count_solutions(puzzle, fixed, starts, rows, cols, boxes, size, bn, 2u64) != 1u64 { return 6u64; }
+    if !solve(puzzle, fixed, starts, rows, cols, boxes, size, bn) { return 7u64; }
+    for i in 0..(size * size) {
+        if puzzle[i] != solution[i] { return 8u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_generated_4x4_puzzles_are_sound() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let puzzle: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let solution: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let order: MutSlice<u64> = mem.alloc_slice::<u64>(16u64);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let sfixed: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let sstarts: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+
+        // Thirty-six puzzles, twelve per level. An easy or a medium puzzle keeps exactly
+        // its target; a hard one keeps four values, or more where no further value can go.
+        for level in 1..4u64 {
+            let mut least: u64 = givens_target(4u64, level);
+            let mut most: u64 = least;
+            if level == HARD {
+                least = 4u64;
+                most = 8u64;
+            }
+            for number in 1..13u64 {
+                let kept: u64 = generate(puzzle, fixed, solution, order, sg, sfixed, starts, sstarts,
+                                         rows, cols, boxes, 4u64, 2u64, level, number);
+                let bad: u64 = check_puzzle(puzzle, fixed, solution, starts, rows, cols, boxes,
+                                            4u64, 2u64, kept, least, most);
+                if bad != 0u64 { return level * 100u64 +% number * 10u64 +% bad; }
+            }
+        }
+
+        // A box side that does not fit the size gives nothing.
+        if generate(puzzle, fixed, solution, order, sg, sfixed, starts, sstarts, rows, cols, boxes,
+                    4u64, 3u64, EASY, 1u64) != 0u64 { return 900u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_a_number_gives_the_same_puzzle() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let puzzle: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let solution: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let order: MutSlice<u64> = mem.alloc_slice::<u64>(16u64);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let sfixed: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let sstarts: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let again: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let other: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+
+        if generate(puzzle, fixed, solution, order, sg, sfixed, starts, sstarts, rows, cols, boxes,
+                    4u64, 2u64, MEDIUM, 5u64) == 0u64 { return 1u64; }
+        let kept: u64 = generate(again, fixed, solution, order, sg, sfixed, starts, sstarts, rows, cols, boxes,
+                                 4u64, 2u64, MEDIUM, 5u64);
+        if kept == 0u64 { return 2u64; }
+        for i in 0..16u64 {
+            if puzzle[i] != again[i] { return 3u64; }
+        }
+        // Another number is another puzzle.
+        if generate(other, fixed, solution, order, sg, sfixed, starts, sstarts, rows, cols, boxes,
+                    4u64, 2u64, MEDIUM, 6u64) == 0u64 { return 4u64; }
+        let mut same: bool = true;
+        for i in 0..16u64 {
+            if puzzle[i] != other[i] { same = false; }
+        }
+        if same { return 5u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_generated_9x9_puzzles_are_sound() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let puzzle: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let solution: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let order: MutSlice<u64> = mem.alloc_slice::<u64>(81u64);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let sfixed: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let sstarts: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(9u64);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(9u64);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(9u64);
+
+        // Nine puzzles, three per level. Seventeen values is the least any 9x9 puzzle needs.
+        for level in 1..4u64 {
+            for number in 1..4u64 {
+                let kept: u64 = generate(puzzle, fixed, solution, order, sg, sfixed, starts, sstarts,
+                                         rows, cols, boxes, 9u64, 3u64, level, number);
+                let bad: u64 = check_puzzle(puzzle, fixed, solution, starts, rows, cols, boxes,
+                                            9u64, 3u64, kept, 17u64, givens_target(9u64, level));
+                if bad != 0u64 { return level * 1000u64 +% number * 10u64 +% bad; }
+            }
+        }
+    }
+    return 0u64;
+}
+
+// Only the easy level: a sparser 16x16 puzzle takes more steps than the reference
+// evaluator allows a test.
+@test
+fn test_generated_16x16_easy_puzzle_is_sound() -> u64 effect(pure) {
+    arena mem(262144u64) {
+        let puzzle: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let solution: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let order: MutSlice<u64> = mem.alloc_slice::<u64>(256u64);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let sfixed: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let sstarts: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(16u64);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(16u64);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(16u64);
+
+        let kept: u64 = generate(puzzle, fixed, solution, order, sg, sfixed, starts, sstarts,
+                                 rows, cols, boxes, 16u64, 4u64, EASY, 1u64);
+        return check_puzzle(puzzle, fixed, solution, starts, rows, cols, boxes,
+                            16u64, 4u64, kept, 17u64, givens_target(16u64, EASY));
+    }
+    return 0u64;
+}
+
+@test
+fn test_glyphs_and_targets() -> u64 effect(pure) {
+    if glyph(0u64) != b'.' { return 1u64; }
+    if glyph(1u64) != b'1' || glyph(9u64) != b'9' { return 2u64; }
+    if glyph(10u64) != b'A' || glyph(16u64) != b'G' { return 3u64; }
+    for v in 1..17u64 {
+        if value_of_glyph(glyph(v)) != v { return 4u64; }
+    }
+    if value_of_glyph(b'0') != 0u64 || value_of_glyph(b'H') != 0u64 || value_of_glyph(b'.') != 0u64 { return 5u64; }
+    if value_of_glyph(b'a') != 10u64 || value_of_glyph(b'g') != 16u64 { return 6u64; }
+
+    if givens_target(4u64, EASY) != 8u64 || givens_target(4u64, MEDIUM) != 6u64 || givens_target(4u64, HARD) != 4u64 { return 7u64; }
+    if givens_target(9u64, EASY) != 45u64 || givens_target(9u64, MEDIUM) != 36u64 || givens_target(9u64, HARD) != 27u64 { return 8u64; }
+    if givens_target(16u64, EASY) != 150u64 || givens_target(16u64, MEDIUM) != 130u64 || givens_target(16u64, HARD) != 115u64 { return 9u64; }
+    // Reference values of splitmix64 from state 0.
+    let mut s: u64 = 0u64;
+    if splitmix64(s) != 0xE220A8397B1DCDAFu64 { return 10u64; }
+    if splitmix64(s) != 0x6E789E6AA1B965F4u64 { return 11u64; }
+    for k in 1..20u64 {
+        if random_below(k, s) >= k { return 12u64; }
+    }
+    return 0u64;
+}

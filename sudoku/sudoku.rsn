@@ -1,0 +1,585 @@
+// Raisin (.rsn) Sudoku — playable terminal game.
+//
+// Usage:
+//   raisin build sudoku/sudoku.rsn -o /tmp/sudoku --cpu scalar
+//   scripts/play.sh /tmp/sudoku [puzzle-number] [difficulty 1-3] [grid-size 4|9|16]
+//
+// A number picks the first puzzle; nothing or 0 picks one at random, and so does every
+// later puzzle. The difficulty is 1 (easy), 2 (medium) or 3 (hard); the grid size is the
+// side of the grid, 4, 9 or 16 cells.
+
+module raisin_sudoku;
+
+import stdlib::os;
+import stdlib::str;
+import stdlib::option;
+import ./sudoku_core as core;
+import ../common/term as term;
+
+// What a cell's `fixed` mark says besides the core's 0 (free) and 1 (a value of the
+// puzzle): 2 is a value that a hint put there. Both stay.
+const HINT: u8 = 2u8;
+
+// Where a round stands.
+const PLAY: u64 = 0u64;
+const PAUSED: u64 = 1u64;
+const SOLVED: u64 = 2u64;
+
+// How often the clock is redrawn while no key comes.
+const TICK_MS: u64 = 250u64;
+
+// Keeps a value inside [lo, hi]. The callers rely on the result range.
+fn clamp(v: u64, lo: u64, hi: u64) -> u64 effect(pure)
+    requires(lo <= hi)
+    ensures(result >= lo)
+    ensures(result <= hi)
+{
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+// A positive decimal command line argument; None when it is absent or malformed.
+@verify(checked)
+fn arg_u64(idx: u64, abuf: inout MutSlice<u8>) -> Option<u64> effect(io) {
+    if os::arg_count() <= idx {
+        return Option::<u64>::None;
+    }
+    let n: i64 = os::arg_copy(idx, abuf);
+    if n <= 0i64 {
+        return Option::<u64>::None;
+    }
+    let v: i64 = str::str_parse_u64(abuf[0..(n as u64)]);
+    if v <= 0i64 {
+        return Option::<u64>::None;
+    }
+    return Option::<u64>::Some(v as u64);
+}
+
+// The side of a box: 2, 3 or 4 for a grid of 4, 9 or 16. Anything else gets 0.
+fn box_of(size: u64) -> u64 effect(pure) {
+    if size == 4u64 {
+        return 2u64;
+    }
+    if size == 9u64 {
+        return 3u64;
+    }
+    if size == 16u64 {
+        return 4u64;
+    }
+    return 0u64;
+}
+
+// The core takes the size of a grid as a runtime value, but a contract such as
+// `puzzle.len >= size * size` is only proven against the literal at the call: hence one
+// branch per grid, here and in the wrappers below. The slices have room for the largest
+// grid whatever the size.
+@verify(checked)
+fn make_puzzle(g: inout MutSlice<u8>, fixed: inout MutSlice<u8>, solution: inout MutSlice<u8>,
+               order: inout MutSlice<u64>, sg: inout MutSlice<u8>, sfixed: inout MutSlice<u8>,
+               starts: inout MutSlice<u8>, sstarts: inout MutSlice<u8>,
+               rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
+               size: u64, level: u64, number: u64) -> u64 effect(pure)
+    requires(g.len >= core::MAX_CELLS)
+    requires(fixed.len == g.len)
+    requires(solution.len == g.len)
+    requires(order.len == g.len)
+    requires(sg.len == g.len)
+    requires(sfixed.len == g.len)
+    requires(starts.len == g.len)
+    requires(sstarts.len == g.len)
+    requires(rows.len >= core::MAX_SIZE)
+    requires(cols.len == rows.len)
+    requires(boxes.len == rows.len)
+{
+    if number < 1u64 {
+        return 0u64;
+    }
+    if size == 4u64 {
+        return core::generate(g, fixed, solution, order, sg, sfixed, starts, sstarts,
+                              rows, cols, boxes, 4u64, 2u64, level, number);
+    }
+    if size == 9u64 {
+        return core::generate(g, fixed, solution, order, sg, sfixed, starts, sstarts,
+                              rows, cols, boxes, 9u64, 3u64, level, number);
+    }
+    return core::generate(g, fixed, solution, order, sg, sfixed, starts, sstarts,
+                          rows, cols, boxes, 16u64, 4u64, level, number);
+}
+
+// `r` and `c` are clamped to the grid so that each branch proves the core's contract
+// with its own literal.
+@verify(checked)
+fn conflicts_at(g: Slice<u8>, size: u64, r: u64, c: u64) -> bool effect(pure)
+    requires(g.len >= core::MAX_CELLS)
+{
+    if size == 4u64 {
+        return core::cell_conflicts(g, 4u64, 2u64, clamp(r, 0u64, 3u64), clamp(c, 0u64, 3u64));
+    }
+    if size == 9u64 {
+        return core::cell_conflicts(g, 9u64, 3u64, clamp(r, 0u64, 8u64), clamp(c, 0u64, 8u64));
+    }
+    return core::cell_conflicts(g, 16u64, 4u64, clamp(r, 0u64, 15u64), clamp(c, 0u64, 15u64));
+}
+
+@verify(checked)
+fn solved_now(g: Slice<u8>, size: u64) -> bool effect(pure)
+    requires(g.len >= core::MAX_CELLS)
+{
+    if size == 4u64 {
+        return core::is_solved(g, 4u64, 2u64);
+    }
+    if size == 9u64 {
+        return core::is_solved(g, 9u64, 3u64);
+    }
+    return core::is_solved(g, 16u64, 4u64);
+}
+
+// The cells of the grid that are still empty.
+@verify(checked)
+fn empty_cells(g: Slice<u8>, size: u64) -> u64 effect(pure) {
+    let mut n: u64 = 0u64;
+    for i in 0..(size * size) {
+        if g[i] == 0u8 {
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+@verify(checked)
+fn put_pad2(out: inout MutSlice<u8>, pos: inout u64, v: u64) -> void effect(pure) {
+    if v < 10u64 {
+        out[pos] = b'0';
+        pos = pos +% 1u64;
+    }
+    term::put_u64(out, pos, v);
+}
+
+// Minutes and seconds: m:ss.
+@verify(checked)
+fn put_time(out: inout MutSlice<u8>, pos: inout u64, ms: u64) -> void effect(pure) {
+    term::put_u64(out, pos, ms / 60000u64);
+    out[pos] = b':';
+    pos = pos +% 1u64;
+    put_pad2(out, pos, (ms / 1000u64) % 60u64);
+}
+
+// One cell: the value in the color of where it comes from, red when it repeats a value
+// of its row, column or box, and in reverse video under the cursor. Two columns wide,
+// then a space.
+@verify(checked)
+fn put_cell(out: inout MutSlice<u8>, pos: inout u64, v: u8, kind: u8, bad: bool, here: bool) -> void effect(pure) {
+    if here {
+        term::put_bytes(out, pos, "\x1b[7m");
+    }
+    if bad {
+        term::put_bytes(out, pos, "\x1b[41;97m");
+    } else if kind == 1u8 {
+        term::put_bytes(out, pos, "\x1b[97m");
+    } else if kind == HINT {
+        term::put_bytes(out, pos, "\x1b[33m");
+    } else if v == 0u8 {
+        term::put_bytes(out, pos, "\x1b[90m");
+    } else {
+        term::put_bytes(out, pos, "\x1b[36m");
+    }
+    out[pos] = core::glyph(v as u64);
+    pos = pos +% 1u64;
+    term::put_bytes(out, pos, "\x1b[0m ");
+}
+
+// What separates column `c` from the one after it: a `|` at the edge of a box, a space
+// within one.
+@verify(checked)
+fn put_sep(out: inout MutSlice<u8>, pos: inout u64, size: u64, bn: u64, c: u64) -> void effect(pure) {
+    let next: u64 = c +% 1u64;
+    if next == size || next % bn == 0u64 {
+        out[pos] = b'|';
+    } else {
+        out[pos] = b' ';
+    }
+    pos = pos +% 1u64;
+}
+
+// A rule between rows of the grid: `+---+---+`, with the `+` at the edges of the boxes.
+@verify(checked)
+fn put_rule(out: inout MutSlice<u8>, pos: inout u64, size: u64, bn: u64) -> void effect(pure) {
+    term::put_bytes(out, pos, "  +");
+    for c in 0..size {
+        term::put_bytes(out, pos, "---");
+        let next: u64 = c +% 1u64;
+        if next == size || next % bn == 0u64 {
+            out[pos] = b'+';
+        } else {
+            out[pos] = b'-';
+        }
+        pos = pos +% 1u64;
+    }
+    term::put_bytes(out, pos, "\x1b[K\n");
+}
+
+// The keys line while playing. What types a value depends on the grid: in a 16x16 grid
+// the letters A to G are values, so only the arrows move there.
+@verify(checked)
+fn put_play_keys(out: inout MutSlice<u8>, pos: inout u64, size: u64) -> void effect(pure) {
+    if size >= 16u64 {
+        term::put_bytes(out, pos, "arrows move   1-9 A-G type   0 erase   H hint   P pause\x1b[K\n");
+    } else {
+        term::put_bytes(out, pos, "arrows or WASD move   1-9 type   0 or backspace erase   H hint   P pause\x1b[K\n");
+    }
+    term::put_bytes(out, pos, "R restart   N next   B previous   C level   V size   Q quit\x1b[K\n");
+}
+
+// The whole screen. `state` is PLAY, PAUSED or SOLVED; a paused grid is not shown.
+@verify(checked)
+fn render(out: inout MutSlice<u8>, g: Slice<u8>, fixed: Slice<u8>, size: u64, bn: u64,
+          cx: u64, cy: u64, elapsed_ms: u64, hints: u64, number: u64, level: u64, state: u64) -> u64 effect(pure)
+    requires(g.len >= core::MAX_CELLS)
+    requires(fixed.len >= core::MAX_CELLS)
+{
+    let mut pos: u64 = 0u64;
+    term::put_bytes(out, pos, "\x1b[HRAISIN SUDOKU  ");
+    term::put_u64(out, pos, size);
+    out[pos] = b'x';
+    pos = pos +% 1u64;
+    term::put_u64(out, pos, size);
+    term::put_bytes(out, pos, "  ");
+    if level <= core::EASY {
+        term::put_bytes(out, pos, "easy");
+    } else if level == core::MEDIUM {
+        term::put_bytes(out, pos, "medium");
+    } else {
+        term::put_bytes(out, pos, "hard");
+    }
+    term::put_bytes(out, pos, "  puzzle ");
+    term::put_u64(out, pos, number);
+    term::put_bytes(out, pos, "  time ");
+    put_time(out, pos, elapsed_ms);
+    term::put_bytes(out, pos, "  hints ");
+    term::put_u64(out, pos, hints);
+    if state == PLAY {
+        term::put_bytes(out, pos, "  empty ");
+        term::put_u64(out, pos, empty_cells(g, size));
+    }
+    term::put_bytes(out, pos, "\x1b[K\n\n");
+
+    if state == PAUSED {
+        term::put_bytes(out, pos, "\n\n  PAUSED\n\n  P resume   Q quit\x1b[K\n");
+        return pos;
+    }
+
+    // The columns, named like the values.
+    term::put_bytes(out, pos, "   ");
+    for c in 0..size {
+        out[pos] = b' ';
+        pos = pos +% 1u64;
+        out[pos] = core::glyph(c + 1u64);
+        pos = pos +% 1u64;
+        out[pos] = b' ';
+        pos = pos +% 1u64;
+        put_sep(out, pos, size, bn, c);
+    }
+    term::put_bytes(out, pos, "\x1b[K\n");
+    put_rule(out, pos, size, bn);
+    for r in 0..size {
+        out[pos] = core::glyph(r + 1u64);
+        pos = pos +% 1u64;
+        term::put_bytes(out, pos, " |");
+        for c in 0..size {
+            let at: u64 = r *% size +% c;
+            out[pos] = b' ';
+            pos = pos +% 1u64;
+            put_cell(out, pos, g[at], fixed[at], conflicts_at(g, size, r, c), r == cy && c == cx);
+            put_sep(out, pos, size, bn, c);
+        }
+        term::put_bytes(out, pos, "\x1b[K\n");
+        let next: u64 = r +% 1u64;
+        if next < size && next % bn == 0u64 {
+            put_rule(out, pos, size, bn);
+        }
+    }
+    put_rule(out, pos, size, bn);
+
+    if state == SOLVED {
+        term::put_bytes(out, pos, "\n  SOLVED in ");
+        put_time(out, pos, elapsed_ms);
+        term::put_bytes(out, pos, "  with ");
+        term::put_u64(out, pos, hints);
+        if hints == 1u64 {
+            term::put_bytes(out, pos, " hint");
+        } else {
+            term::put_bytes(out, pos, " hints");
+        }
+        term::put_bytes(out, pos, "\x1b[K\n\n  N or ENTER next   R again   C level   V size   Q quit\x1b[K\n");
+    } else {
+        term::put_bytes(out, pos, "\n");
+        put_play_keys(out, pos, size);
+    }
+    return pos;
+}
+
+@verify(checked)
+fn draw(frame: inout MutSlice<u8>, g: Slice<u8>, fixed: Slice<u8>, size: u64, bn: u64,
+        cx: u64, cy: u64, elapsed_ms: u64, hints: u64, number: u64, level: u64, state: u64) -> void effect(io)
+    requires(g.len >= core::MAX_CELLS)
+    requires(fixed.len >= core::MAX_CELLS)
+{
+    let flen: u64 = render(frame, g, fixed, size, bn, cx, cy, elapsed_ms, hints, number, level, state);
+    let _w: i64 = os::stdout_write(frame[0..flen]);
+}
+
+@test
+fn test_box_of_and_clamp() -> u64 effect(pure) {
+    if box_of(4u64) != 2u64 || box_of(9u64) != 3u64 || box_of(16u64) != 4u64 { return 1u64; }
+    if box_of(0u64) != 0u64 || box_of(8u64) != 0u64 || box_of(25u64) != 0u64 { return 2u64; }
+    if clamp(0u64, core::EASY, core::HARD) != core::EASY { return 3u64; }
+    if clamp(9u64, core::EASY, core::HARD) != core::HARD { return 4u64; }
+    if clamp(2u64, core::EASY, core::HARD) != core::MEDIUM { return 5u64; }
+    return 0u64;
+}
+
+@test
+fn test_the_screen_shows_the_grid() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let g: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let g9: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let fixed9: MutSlice<u8> = mem.alloc_slice::<u8>(81u64);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(32768u64);
+
+        // The example, in a grid that has room for 16x16 too.
+        if !core::load_text(core::EXAMPLE, 9u64, g9, fixed9) { return 1u64; }
+        for i in 0..81u64 {
+            g[i] = g9[i];
+            fixed[i] = fixed9[i];
+        }
+        let n: u64 = render(out, g, fixed, 9u64, 3u64, 0u64, 0u64, 65000u64, 0u64, 42u64, core::MEDIUM, PLAY);
+        if n == 0u64 || n > out.len { return 2u64; }
+        // After the cursor-home escape, the header names the grid, the level, the puzzle
+        // and the time.
+        let header: Slice<u8> = "RAISIN SUDOKU  9x9  medium  puzzle 42  time 1:05  hints 0  empty ";
+        if out[0] != 27u8 || out[1] != b'[' || out[2] != b'H' { return 3u64; }
+        if n < header.len +% 3u64 { return 4u64; }
+        for i in 0..header.len {
+            if out[i +% 3u64] != header[i] { return 40u64 +% i; }
+        }
+        // A 4x4 grid is drawn whole, and so is a 16x16 one.
+        let n4: u64 = render(out, g, fixed, 4u64, 2u64, 3u64, 3u64, 0u64, 0u64, 1u64, core::EASY, PLAY);
+        if n4 == 0u64 || n4 >= n { return 5u64; }
+        let n16: u64 = render(out, g, fixed, 16u64, 4u64, 15u64, 15u64, 0u64, 2u64, 1u64, core::HARD, SOLVED);
+        if n16 <= n || n16 > out.len { return 6u64; }
+        // A paused screen is short.
+        let np: u64 = render(out, g, fixed, 9u64, 3u64, 0u64, 0u64, 0u64, 0u64, 1u64, core::EASY, PAUSED);
+        if np >= n4 { return 7u64; }
+    }
+    return 0u64;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(262144u64) {
+        let g: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let fixed: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let solution: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let order: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_CELLS);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let sfixed: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let starts: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let sstarts: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_CELLS);
+        let rows: MutSlice<u32> = mem.alloc_slice::<u32>(core::MAX_SIZE);
+        let cols: MutSlice<u32> = mem.alloc_slice::<u32>(core::MAX_SIZE);
+        let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(core::MAX_SIZE);
+        let frame: MutSlice<u8> = mem.alloc_slice::<u8>(32768u64);
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+
+        let first: u64 = arg_u64(1u64, abuf).unwrap_or(0u64);
+        let mut level: u64 = clamp(arg_u64(2u64, abuf).unwrap_or(core::MEDIUM), core::EASY, core::HARD);
+        let mut size: u64 = arg_u64(3u64, abuf).unwrap_or(9u64);
+        let mut bn: u64 = box_of(size);
+        if bn == 0u64 {
+            let _e: i64 = os::stderr_write("sudoku: the grid size must be 4, 9 or 16\n");
+            return 2u64;
+        }
+
+        if term::raw_mode(true) != 0i64 {
+            let _e: i64 = os::stderr_write("sudoku: needs a terminal on stdin, e.g. scripts/play.sh /tmp/sudoku\n");
+            return 2u64;
+        }
+        let mut seed: u64 = term::random_seed(rnd);
+        let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+
+        let mut number: u64 = first;
+        let mut quit: bool = false;
+        let mut failed: bool = false;
+        while !quit {
+            if number < 1u64 {
+                number = core::random_below(1000000u64, seed) + 1u64;
+            }
+            let kept: u64 = make_puzzle(g, fixed, solution, order, sg, sfixed, starts, sstarts,
+                                       rows, cols, boxes, size, level, number);
+            if kept < 1u64 {
+                failed = true;
+                break;
+            }
+            let mut cx: u64 = size / 2u64;
+            let mut cy: u64 = size / 2u64;
+            let mut hints: u64 = 0u64;
+            let mut state: u64 = PLAY;
+            // The clock starts with the first value placed and stops at a pause.
+            let mut running: bool = false;
+            let mut start_ms: u64 = 0u64;
+            let mut elapsed: u64 = 0u64;
+            let mut again: bool = false;
+            while !quit && !again {
+                let now: u64 = term::now_ms();
+                let mut shown: u64 = elapsed;
+                if running && state == PLAY {
+                    shown = elapsed +% (now -% start_ms);
+                }
+                draw(frame, g, fixed, size, bn, cx, cy, shown, hints, number, level, state);
+
+                let key: u64 = term::decode_char(kbuf, term::read_press(kbuf, TICK_MS));
+                if key == term::KEY_NONE {
+                    continue;
+                }
+                if key == term::KEY_QUIT {
+                    quit = true;
+                } else if state == PAUSED {
+                    if key == (b'p' as u64) || key == (b'P' as u64) {
+                        state = PLAY;
+                        start_ms = term::now_ms();
+                    }
+                } else if state == SOLVED {
+                    if key == term::KEY_CONFIRM || key == (b'n' as u64) || key == (b'N' as u64) {
+                        number = 0u64;
+                        again = true;
+                    } else if key == (b'r' as u64) || key == (b'R' as u64) {
+                        again = true;
+                    } else if key == (b'b' as u64) || key == (b'B' as u64) {
+                        if number > 1u64 {
+                            number = number - 1u64;
+                        }
+                        again = true;
+                    } else if key == (b'c' as u64) || key == (b'C' as u64) {
+                        level = (level % core::HARD) + 1u64;
+                        again = true;
+                    } else if key == (b'v' as u64) || key == (b'V' as u64) {
+                        // 9, 16, 4, 9, ...
+                        if size == 9u64 {
+                            size = 16u64;
+                        } else if size == 16u64 {
+                            size = 4u64;
+                        } else {
+                            size = 9u64;
+                        }
+                        bn = box_of(size);
+                        again = true;
+                    }
+                } else {
+                    let at: u64 = cy *% size +% cx;
+                    // A value, when the key is one of the grid's.
+                    let v: u64 = core::value_of_glyph(key as u8);
+                    if v >= 1u64 && v <= size {
+                        if fixed[at] == 0u8 {
+                            g[at] = v as u8;
+                            if !running {
+                                running = true;
+                                start_ms = now;
+                            }
+                        }
+                    } else if key == term::KEY_LEFT {
+                        if cx > 0u64 {
+                            cx = cx -% 1u64;
+                        }
+                    } else if key == term::KEY_RIGHT {
+                        if cx +% 1u64 < size {
+                            cx = cx +% 1u64;
+                        }
+                    } else if key == term::KEY_UP {
+                        if cy > 0u64 {
+                            cy = cy -% 1u64;
+                        }
+                    } else if key == term::KEY_DOWN {
+                        if cy +% 1u64 < size {
+                            cy = cy +% 1u64;
+                        }
+                    } else if key == term::KEY_BACKSPACE || key == (b'0' as u64) || key == (b' ' as u64) {
+                        if fixed[at] == 0u8 {
+                            g[at] = 0u8;
+                            if !running {
+                                running = true;
+                                start_ms = now;
+                            }
+                        }
+                    } else if key == (b'h' as u64) || key == (b'H' as u64) {
+                        // The cursor's value, as in the solution.
+                        if fixed[at] == 0u8 {
+                            g[at] = solution[at];
+                            fixed[at] = HINT;
+                            hints = hints +% 1u64;
+                            if !running {
+                                running = true;
+                                start_ms = now;
+                            }
+                        }
+                    } else if key == (b'p' as u64) || key == (b'P' as u64) {
+                        state = PAUSED;
+                        if running {
+                            elapsed = elapsed +% (term::now_ms() -% start_ms);
+                        }
+                    } else if key == (b'r' as u64) || key == (b'R' as u64) {
+                        again = true;
+                    } else if key == (b'n' as u64) || key == (b'N' as u64) || key == term::KEY_CONFIRM {
+                        number = 0u64;
+                        again = true;
+                    } else if key == (b'b' as u64) || key == (b'B' as u64) {
+                        if number > 1u64 {
+                            number = number - 1u64;
+                        }
+                        again = true;
+                    } else if key == (b'c' as u64) || key == (b'C' as u64) {
+                        level = (level % core::HARD) + 1u64;
+                        again = true;
+                    } else if key == (b'v' as u64) || key == (b'V' as u64) {
+                        if size == 9u64 {
+                            size = 16u64;
+                        } else if size == 16u64 {
+                            size = 4u64;
+                        } else {
+                            size = 9u64;
+                        }
+                        bn = box_of(size);
+                        again = true;
+                    }
+                    // A full grid without a repeat is solved.
+                    if !again && !quit && solved_now(g, size) {
+                        state = SOLVED;
+                        if running {
+                            elapsed = elapsed +% (term::now_ms() -% start_ms);
+                            // The clock ticks in milliseconds; a round cannot take less.
+                            if elapsed == 0u64 {
+                                elapsed = 1u64;
+                            }
+                        }
+                        running = false;
+                    }
+                }
+            }
+        }
+
+        let _raw_off: i64 = term::raw_mode(false);
+        let _show: i64 = os::stdout_write("\x1b[?25h\n");
+        if failed {
+            let _e: i64 = os::stderr_write("sudoku: cannot make this puzzle\n");
+            return 2u64;
+        }
+    }
+    return 0u64;
+}

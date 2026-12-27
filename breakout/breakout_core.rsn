@@ -1,0 +1,1036 @@
+// Breakout logic: a ball in floating point, a paddle, bricks and sparks in arrays of
+// floats that the SIMD kernels walk eight at a time.
+// Pure: no rendering, no input, no clock.
+module breakout_core;
+
+// The field is FIELD_W cells wide and FIELD_H cells tall. A cell is about twice as
+// tall as it is wide, so heights are counted in half-rows: x runs from 0 to FIELD_W,
+// y from 0 at the ceiling to FIELD_TOP at the floor.
+const FIELD_W: u64 = 64u64;
+const FIELD_H: u64 = 22u64;
+const FIELD_TOP: f32 = 44.0f32;
+
+// A brick is BRICK_W by BRICK_H, 8 by 2 cells: BRICK_COLS by BRICK_ROWS of them cover
+// the top of the field.
+const BRICK_W: f32 = 8.0f32;
+const BRICK_H: f32 = 4.0f32;
+const BRICK_COLS: u64 = 8u64;
+const BRICK_ROWS: u64 = 6u64;
+const BRICKS: u64 = 48u64;
+
+// The bricks live in slices of floats. A kernel proves `i + 8 <= len` for its loads
+// from `len >= BRICKS + 8`, so the slices are eight longer than the bricks and the
+// last eight slots stay empty.
+const BRICK_CAP: u64 = 56u64;
+
+// A brick moved here is out of the field for good: broken bricks go there.
+const GONE: f32 = 1000.0f32;
+
+// The paddle is PADDLE_W wide and PADDLE_H tall, one cell, and slides along the floor;
+// one key press moves it PADDLE_STEP.
+const PADDLE_W: f32 = 10.0f32;
+const PADDLE_H: f32 = 2.0f32;
+const PADDLE_Y: f32 = 40.0f32;
+const PADDLE_STEP: f32 = 2.0f32;
+
+// How far the paddle may follow the ball in one frame when the game plays itself.
+const TRACK_STEP: f32 = 6.0f32;
+
+// The ball's radius, half a cell.
+const RADIUS: f32 = 0.5f32;
+
+// Time: FRAMES a second, each in SUBSTEPS pieces of DT.
+const FRAMES: u64 = 50u64;
+const SUBSTEPS: u64 = 2u64;
+const DT: f32 = 0.01f32;
+
+// The ball's speed in cells a second: SPEED0 on level 1, plus SPEED_STEP a level.
+const SPEED0: f32 = 26.0f32;
+const SPEED_STEP: f32 = 3.0f32;
+
+const LIVES: u64 = 3u64;
+
+// A steel brick takes no hits and does not count towards clearing the level.
+const STEEL: u8 = 255u8;
+
+// Where the ball goes after the paddle: DIRS directions, from 72 degrees left of
+// straight up to 72 degrees right, 12 degrees apart. The tables are functions: a
+// const slice can only be a string.
+const DIRS: u64 = 13u64;
+
+fn dir_sin(d: u64) -> f32 effect(pure)
+    requires(d < DIRS)
+{
+    if d == 0u64 { return -0.95105654f32; }
+    if d == 1u64 { return -0.866025388f32; }
+    if d == 2u64 { return -0.74314481f32; }
+    if d == 3u64 { return -0.587785244f32; }
+    if d == 4u64 { return -0.406736642f32; }
+    if d == 5u64 { return -0.207911685f32; }
+    if d == 6u64 { return 0f32; }
+    if d == 7u64 { return 0.207911685f32; }
+    if d == 8u64 { return 0.406736642f32; }
+    if d == 9u64 { return 0.587785244f32; }
+    if d == 10u64 { return 0.74314481f32; }
+    if d == 11u64 { return 0.866025388f32; }
+    return 0.95105654f32;
+}
+
+fn dir_cos(d: u64) -> f32 effect(pure)
+    requires(d < DIRS)
+{
+    if d == 0u64 { return 0.309017003f32; }
+    if d == 1u64 { return 0.5f32; }
+    if d == 2u64 { return 0.669130623f32; }
+    if d == 3u64 { return 0.809017003f32; }
+    if d == 4u64 { return 0.91354543f32; }
+    if d == 5u64 { return 0.978147626f32; }
+    if d == 6u64 { return 1f32; }
+    if d == 7u64 { return 0.978147626f32; }
+    if d == 8u64 { return 0.91354543f32; }
+    if d == 9u64 { return 0.809017003f32; }
+    if d == 10u64 { return 0.669130623f32; }
+    if d == 11u64 { return 0.5f32; }
+    return 0.309017003f32;
+}
+
+// Sparks: PARTICLES of them in slices eight longer, like the bricks.
+const PARTICLES: u64 = 256u64;
+const PART_CAP: u64 = 264u64;
+const GRAVITY: f32 = 40.0f32;
+const BURST: u64 = 24u64;
+
+// Score popups, a table of structs whose rise the compiler vectorizes.
+const POPUPS: u64 = 16u64;
+
+// The three levels, BRICK_ROWS rows of BRICK_COLS cells each: 1, 2 and 3 are bricks
+// that take that many hits, @ is steel, . is empty.
+const LEVEL_COUNT: u64 = 3u64;
+const LEVEL_1: Slice<u8> = ".........111111..122221..111111....11...........";
+const LEVEL_2: Slice<u8> = "323223232323323211111111...@@....111111.........";
+const LEVEL_3: Slice<u8> = "@.33333.3.22222.3.12221.3.11111...3..3..........";
+
+// The ball. While `stuck` it rests on the paddle and waits to be launched.
+struct Ball {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    stuck: bool,
+}
+
+// The paddle's left edge; its size is fixed.
+struct Paddle {
+    x: f32,
+}
+
+// The score, the lives left, the bricks still to break and the level.
+struct Tally {
+    score: u64,
+    lives: u64,
+    left: u64,
+    level: u64,
+}
+
+// What one step did, for the screen: whether the ball met a brick (`hit`) and broke
+// it (`broke`), where and for how much (`value`), and whether it met the paddle, a
+// wall or the floor.
+struct Fx {
+    hit: u64,
+    broke: u64,
+    x: f32,
+    y: f32,
+    value: u64,
+    lost: u64,
+    paddle: u64,
+    wall: u64,
+}
+
+// A score popup rising from a broken brick.
+struct Popup {
+    x: f32,
+    y: f32,
+    life: f32,
+    value: u64,
+}
+
+fn absf(v: f32) -> f32 effect(pure) {
+    if v < 0.0f32 {
+        return -v;
+    }
+    return v;
+}
+
+fn minf(a: f32, b: f32) -> f32 effect(pure) {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn maxf(a: f32, b: f32) -> f32 effect(pure) {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn clampf(v: f32, lo: f32, hi: f32) -> f32 effect(pure) {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+// The cell a coordinate falls in, kept inside [0, n). A cast from a float has no
+// range the prover can use (ISSUES.md), so the guard on the cast result is what
+// makes the bound; callers only rely on `result < n`.
+fn cell_of(x: f32, n: u64) -> u64 effect(pure)
+    requires(n > 0u64)
+    ensures(result < n)
+{
+    if x < 0.0f32 {
+        return 0u64;
+    }
+    if x >= (n as f32) {
+        return n - 1u64;
+    }
+    let c: u64 = x as u64;
+    if c >= n {
+        return 0u64;
+    }
+    return c;
+}
+
+fn splitmix64(state: inout u64) -> u64 effect(pure) {
+    state = state +% 0x9E3779B97F4A7C15u64;
+    let mut z: u64 = state;
+    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
+    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
+    return z ^ (z >> 31u64);
+}
+
+// A random number below `n`. Advances `state`.
+fn random_below(n: u64, state: inout u64) -> u64 effect(pure)
+    requires(n > 0u64)
+    ensures(result < n)
+{
+    return splitmix64(state) % n;
+}
+
+// A float in [0, 1) from the random state.
+fn random01(state: inout u64) -> f32 effect(pure) {
+    return (splitmix64(state) >> 40u64) as f32 / 16777216.0f32;
+}
+
+fn level_text(level: u64) -> Slice<u8> effect(pure)
+    requires(level > 0u64)
+    requires(level <= LEVEL_COUNT)
+    ensures(result.len >= BRICKS)
+{
+    if level == 1u64 {
+        return LEVEL_1;
+    }
+    if level == 2u64 {
+        return LEVEL_2;
+    }
+    return LEVEL_3;
+}
+
+fn level_speed(level: u64) -> f32 effect(pure)
+    requires(level > 0u64)
+{
+    return SPEED0 + ((level - 1u64) as f32) * SPEED_STEP;
+}
+
+// The hits a level's cell stands for.
+fn glyph_hits(ch: u8) -> u8 effect(pure) {
+    if ch == b'1' {
+        return 1u8;
+    }
+    if ch == b'2' {
+        return 2u8;
+    }
+    if ch == b'3' {
+        return 3u8;
+    }
+    if ch == b'@' {
+        return STEEL;
+    }
+    return 0u8;
+}
+
+// The level `text` describes: brick rectangles and hits, the rest of the slots empty.
+// `left` becomes the number of bricks to break; score, lives and level are kept.
+fn load_level(text: Slice<u8>, x0: inout MutSlice<f32>, x1: inout MutSlice<f32>,
+              y0: inout MutSlice<f32>, y1: inout MutSlice<f32>,
+              hp: inout MutSlice<u8>, most: inout MutSlice<u8>, tally: inout Tally) -> void effect(pure)
+    requires(text.len >= BRICKS)
+    requires(x0.len >= BRICK_CAP)
+    requires(x1.len == x0.len)
+    requires(y0.len == x0.len)
+    requires(y1.len == x0.len)
+    requires(hp.len >= x0.len)
+    requires(most.len >= x0.len)
+{
+    let mut left: u64 = 0u64;
+    for r in 0..BRICK_ROWS {
+        for c in 0..BRICK_COLS {
+            let s: u64 = r * BRICK_COLS + c;
+            let ch: u8 = text[r * BRICK_COLS + c];
+            let hits: u8 = glyph_hits(ch);
+            x0[s] = (c as f32) * BRICK_W;
+            x1[s] = ((c + 1u64) as f32) * BRICK_W;
+            y0[s] = (r as f32) * BRICK_H;
+            y1[s] = ((r + 1u64) as f32) * BRICK_H;
+            hp[s] = hits;
+            most[s] = hits;
+            if hits > 0u8 {
+                if hits < STEEL {
+                    left = left +% 1u64;
+                }
+            } else {
+                // Empty cells are bricks that are already gone.
+                y0[s] = GONE;
+                y1[s] = GONE + BRICK_H;
+            }
+        }
+    }
+    for s in BRICKS..BRICK_CAP {
+        x0[s] = GONE;
+        x1[s] = GONE + BRICK_W;
+        y0[s] = GONE;
+        y1[s] = GONE + BRICK_H;
+        hp[s] = 0u8;
+        most[s] = 0u8;
+    }
+    tally.left = left;
+}
+
+fn rest_ball(ball: inout Ball, paddle: Paddle) -> void effect(pure) {
+    ball.x = paddle.x + PADDLE_W * 0.5f32;
+    ball.y = PADDLE_Y - RADIUS;
+    ball.vx = 0.0f32;
+    ball.vy = 0.0f32;
+    ball.stuck = true;
+}
+
+fn launch(ball: inout Ball, speed: f32, dir: u64) -> void effect(pure)
+    requires(dir < DIRS)
+{
+    ball.vx = speed * dir_sin(dir);
+    ball.vy = -(speed * dir_cos(dir));
+    ball.stuck = false;
+}
+
+fn move_paddle(paddle: inout Paddle, dx: f32) -> void effect(pure) {
+    paddle.x = clampf(paddle.x + dx, 0.0f32, (FIELD_W as f32) - PADDLE_W);
+}
+
+// The paddle follows the ball, at most `max_step` a frame. The game plays itself with this.
+fn track_ball(paddle: inout Paddle, ball: Ball, max_step: f32) -> void effect(pure) {
+    let d: f32 = (ball.x - PADDLE_W * 0.5f32) - paddle.x;
+    move_paddle(paddle, clampf(d, -max_step, max_step));
+}
+
+// How far the ball reaches into each of eight bricks, lane by lane: the smaller of the
+// overlaps along x and y, zero or less where they do not touch. Returns the largest of
+// the eight and leaves all eight in `depth`.
+fn block_depth(x0: Slice<f32>, x1: Slice<f32>, y0: Slice<f32>, y1: Slice<f32>, i: u64,
+               bx: f32, ball_y: f32, r: f32, depth: inout MutSlice<f32>) -> f32 effect(pure)
+    requires(x0.len >= i + 8u64)
+    requires(x1.len == x0.len)
+    requires(y0.len == x0.len)
+    requires(y1.len == x0.len)
+    requires(depth.len >= 8u64)
+{
+    let vx0: v8f32 = simd::load(x0, i);
+    let vx1: v8f32 = simd::load(x1, i);
+    let vy0: v8f32 = simd::load(y0, i);
+    let vy1: v8f32 = simd::load(y1, i);
+    let vhi_x: v8f32 = simd::broadcast(bx + r);
+    let vlo_x: v8f32 = simd::broadcast(bx - r);
+    let vhi_y: v8f32 = simd::broadcast(ball_y + r);
+    let vlo_y: v8f32 = simd::broadcast(ball_y - r);
+    let dx: v8f32 = simd::fast_min(vx1, vhi_x) - simd::fast_max(vx0, vlo_x);
+    let dy: v8f32 = simd::fast_min(vy1, vhi_y) - simd::fast_max(vy0, vlo_y);
+    let d: v8f32 = simd::fast_min(dx, dy);
+    simd::store(depth, 0u64, d);
+    return simd::hmax(d);
+}
+
+// The same for one brick, without SIMD: the tests compare the two.
+fn brick_depth(x0: Slice<f32>, x1: Slice<f32>, y0: Slice<f32>, y1: Slice<f32>, s: u64,
+               bx: f32, ball_y: f32, r: f32) -> f32 effect(pure)
+    requires(s < x0.len)
+    requires(x1.len == x0.len)
+    requires(y0.len == x0.len)
+    requires(y1.len == x0.len)
+{
+    let dx: f32 = minf(x1[s], bx + r) - maxf(x0[s], bx - r);
+    let dy: f32 = minf(y1[s], ball_y + r) - maxf(y0[s], ball_y - r);
+    return minf(dx, dy);
+}
+
+// The lane with the largest value among the first eight of `d`; ties go to the lower lane.
+fn widest(d: Slice<f32>) -> u64 effect(pure)
+    requires(d.len >= 8u64)
+    ensures(result < 8u64)
+{
+    let mut k: u64 = 0u64;
+    let mut best: f32 = d[0];
+    if d[1] > best {
+        best = d[1];
+        k = 1u64;
+    }
+    if d[2] > best {
+        best = d[2];
+        k = 2u64;
+    }
+    if d[3] > best {
+        best = d[3];
+        k = 3u64;
+    }
+    if d[4] > best {
+        best = d[4];
+        k = 4u64;
+    }
+    if d[5] > best {
+        best = d[5];
+        k = 5u64;
+    }
+    if d[6] > best {
+        best = d[6];
+        k = 6u64;
+    }
+    if d[7] > best {
+        k = 7u64;
+    }
+    return k;
+}
+
+// The ball meets brick `widest(depth)` of the block whose slots start at the slices'
+// first slot, if it still touches it: the ball is pushed out and turned away on the
+// side it entered, and the brick loses a hit unless it is steel. A broken brick goes
+// to GONE and counts. Returns the brick's slot plus one, or 0 when the ball does not
+// touch it.
+// touch it. The caller passes the block's own sub-slices: an offset read such as
+// `x0[i + k]` is not provable from `len >= i + 8` (#29). The length clauses are
+// written one by one, since sub-slices of equal length cut at the same offset are
+// not known to have equal length either.
+fn hit_brick(ball: inout Ball, x0: inout MutSlice<f32>, x1: inout MutSlice<f32>,
+             y0: inout MutSlice<f32>, y1: inout MutSlice<f32>, hp: inout MutSlice<u8>,
+             most: Slice<u8>, tally: inout Tally, fx: inout Fx, depth: Slice<f32>) -> u64 effect(pure)
+    requires(x0.len >= 8u64)
+    requires(x1.len >= 8u64)
+    requires(y0.len >= 8u64)
+    requires(y1.len >= 8u64)
+    requires(hp.len >= 8u64)
+    requires(most.len >= 8u64)
+    requires(depth.len >= 8u64)
+{
+    let b: u64 = widest(depth);
+    let dx: f32 = minf(x1[b], ball.x + RADIUS) - maxf(x0[b], ball.x - RADIUS);
+    let dy: f32 = minf(y1[b], ball.y + RADIUS) - maxf(y0[b], ball.y - RADIUS);
+    if dx < 0.0f32 {
+        return 0u64;
+    }
+    if dy < 0.0f32 {
+        return 0u64;
+    }
+    if dx < dy {
+        if ball.x < (x0[b] + x1[b]) * 0.5f32 {
+            ball.x = x0[b] - RADIUS;
+            ball.vx = -absf(ball.vx);
+        } else {
+            ball.x = x1[b] + RADIUS;
+            ball.vx = absf(ball.vx);
+        }
+    } else {
+        if ball.y < (y0[b] + y1[b]) * 0.5f32 {
+            ball.y = y0[b] - RADIUS;
+            ball.vy = -absf(ball.vy);
+        } else {
+            ball.y = y1[b] + RADIUS;
+            ball.vy = absf(ball.vy);
+        }
+    }
+    fx.hit = 1u64;
+    fx.x = (x0[b] + x1[b]) * 0.5f32;
+    fx.y = (y0[b] + y1[b]) * 0.5f32;
+    let hits: u8 = hp[b];
+    if hits < 1u8 {
+        return b + 1u64;
+    }
+    if hits == STEEL {
+        return b + 1u64;
+    }
+    let left: u8 = hits - 1u8;
+    hp[b] = left;
+    if left > 0u8 {
+        return b + 1u64;
+    }
+    y0[b] = GONE;
+    y1[b] = GONE + BRICK_H;
+    tally.left = tally.left -% 1u64;
+    fx.value = 10u64 * (most[b] as u64);
+    tally.score = tally.score +% fx.value;
+    fx.broke = 1u64;
+    return b + 1u64;
+}
+
+// The ball comes down on the paddle and leaves along one of the DIRS directions,
+// picked by where it landed: the middle sends it straight up, an edge up to 72
+// degrees sideways. A ball already past the paddle is left to fall.
+fn bounce_paddle(ball: inout Ball, paddle: Paddle, speed: f32, fx: inout Fx) -> void effect(pure) {
+    if ball.y < PADDLE_Y - RADIUS {
+        return;
+    }
+    if ball.y > PADDLE_Y + PADDLE_H {
+        return;
+    }
+    if ball.x + RADIUS < paddle.x {
+        return;
+    }
+    if ball.x - RADIUS > paddle.x + PADDLE_W {
+        return;
+    }
+    let t: f32 = (ball.x - paddle.x) / PADDLE_W * 2.0f32 - 1.0f32;
+    launch(ball, speed, cell_of((t + 1.0f32) * 6.5f32, DIRS));
+    ball.y = PADDLE_Y - RADIUS;
+    fx.paddle = 1u64;
+}
+
+// One substep: the ball moves, bounces off the walls, the paddle and one brick, or
+// falls through the floor and costs a life. `fx` says what happened.
+fn step_ball(ball: inout Ball, paddle: Paddle, speed: f32,
+             x0: inout MutSlice<f32>, x1: inout MutSlice<f32>, y0: inout MutSlice<f32>, y1: inout MutSlice<f32>,
+             hp: inout MutSlice<u8>, most: Slice<u8>, tally: inout Tally, fx: inout Fx,
+             depth: inout MutSlice<f32>) -> void effect(pure)
+    requires(x0.len >= BRICK_CAP)
+    requires(x1.len == x0.len)
+    requires(y0.len == x0.len)
+    requires(y1.len == x0.len)
+    requires(hp.len >= x0.len)
+    requires(most.len >= x0.len)
+    requires(depth.len >= 8u64)
+{
+    fx.hit = 0u64;
+    fx.broke = 0u64;
+    fx.value = 0u64;
+    fx.lost = 0u64;
+    fx.paddle = 0u64;
+    fx.wall = 0u64;
+    if ball.stuck {
+        rest_ball(ball, paddle);
+        return;
+    }
+    ball.x = ball.x + ball.vx * DT;
+    ball.y = ball.y + ball.vy * DT;
+    if ball.x < RADIUS {
+        ball.x = RADIUS;
+        ball.vx = absf(ball.vx);
+        fx.wall = 1u64;
+    }
+    if ball.x > (FIELD_W as f32) - RADIUS {
+        ball.x = (FIELD_W as f32) - RADIUS;
+        ball.vx = -absf(ball.vx);
+        fx.wall = 1u64;
+    }
+    if ball.y < RADIUS {
+        ball.y = RADIUS;
+        ball.vy = absf(ball.vy);
+        fx.wall = 1u64;
+    }
+    if ball.y > FIELD_TOP {
+        fx.lost = 1u64;
+        if tally.lives > 0u64 {
+            tally.lives = tally.lives - 1u64;
+        }
+        rest_ball(ball, paddle);
+        return;
+    }
+    if ball.vy > 0.0f32 {
+        bounce_paddle(ball, paddle, speed, fx);
+    }
+    for i in 0..BRICKS step 8 {
+        let best: f32 = block_depth(x0, x1, y0, y1, i, ball.x, ball.y, RADIUS, depth);
+        if best > 0.0f32 {
+            if hit_brick(ball, x0[i..], x1[i..], y0[i..], y1[i..], hp[i..], most[i..], tally, fx, depth) > 0u64 {
+                return;
+            }
+        }
+    }
+}
+
+// Sparks from a brick at (x, y): `n` of the resting particles start there with speeds
+// and directions from the random state.
+fn spawn_burst(x: f32, y: f32, n: u64,
+               px: inout MutSlice<f32>, py: inout MutSlice<f32>, vx: inout MutSlice<f32>, vy: inout MutSlice<f32>,
+               life: inout MutSlice<f32>, rnd: inout u64) -> void effect(pure)
+    requires(life.len >= PARTICLES)
+    requires(px.len == life.len)
+    requires(py.len == life.len)
+    requires(vx.len == life.len)
+    requires(vy.len == life.len)
+{
+    let mut spawned: u64 = 0u64;
+    for i in 0..PARTICLES {
+        if spawned >= n {
+            return;
+        }
+        if life[i] <= 0.0f32 {
+            px[i] = x;
+            py[i] = y;
+            vx[i] = (random01(rnd) - 0.5f32) * 36.0f32;
+            vy[i] = -(random01(rnd) * 22.0f32 + 2.0f32);
+            life[i] = random01(rnd) * 0.5f32 + 0.4f32;
+            spawned = spawned +% 1u64;
+        }
+    }
+}
+
+// Every particle moves for `dt`, falls, and spends `dt` of its life: eight at a time.
+fn move_particles(px: inout MutSlice<f32>, py: inout MutSlice<f32>, vx: Slice<f32>, vy: inout MutSlice<f32>,
+                  life: inout MutSlice<f32>, dt: f32) -> void effect(pure)
+    requires(px.len >= PARTICLES + 8u64)
+    requires(py.len == px.len)
+    requires(vx.len == px.len)
+    requires(vy.len == px.len)
+    requires(life.len == px.len)
+{
+    let vdt: v8f32 = simd::broadcast(dt);
+    let vg: v8f32 = simd::broadcast(GRAVITY);
+    for i in 0..PARTICLES step 8 {
+        let vpx: v8f32 = simd::load(px, i);
+        let vpy: v8f32 = simd::load(py, i);
+        let vvx: v8f32 = simd::load(vx, i);
+        let vvy: v8f32 = simd::load(vy, i);
+        let vl: v8f32 = simd::load(life, i);
+        simd::store(px, i, simd::fma(vvx, vdt, vpx));
+        simd::store(py, i, simd::fma(vvy, vdt, vpy));
+        simd::store(vy, i, simd::fma(vg, vdt, vvy));
+        simd::store(life, i, vl - vdt);
+    }
+}
+
+// Every popup rises and fades for `dt`. A plain loop over struct fields: the table
+// keeps them in columns, so the compiler vectorizes it.
+@fast_math
+fn rise_popups(n: u64, dt: f32, p: inout Table<Popup>) -> void effect(pure)
+    requires(p.len >= n)
+{
+    for i in 0..n {
+        p[i].y = p[i].y - 9.0f32 * dt;
+        p[i].life = p[i].life - dt;
+    }
+}
+
+// A popup for `value` points at (x, y), in the first popup that has faded.
+fn spawn_popup(p: inout Table<Popup>, x: f32, y: f32, value: u64) -> void effect(pure)
+    requires(p.len >= POPUPS)
+{
+    for i in 0..POPUPS {
+        if p[i].life <= 0.0f32 {
+            p[i].x = x;
+            p[i].y = y;
+            p[i].life = 0.9f32;
+            p[i].value = value;
+            return;
+        }
+    }
+}
+
+@test
+fn test_cells_directions_and_widest() -> u64 effect(pure) {
+    if cell_of(-1.5f32, FIELD_W) != 0u64 { return 1u64; }
+    if cell_of(3.7f32, FIELD_W) != 3u64 { return 2u64; }
+    if cell_of(64.0f32, FIELD_W) != 63u64 { return 3u64; }
+    if cell_of(1000.0f32, FIELD_H) != 21u64 { return 4u64; }
+    if cell_of(43.9f32, FIELD_H) != 21u64 { return 5u64; }
+    // The directions are unit vectors, turning from one side to the other.
+    for d in 0..DIRS {
+        let s2: f32 = dir_sin(d) * dir_sin(d) + dir_cos(d) * dir_cos(d) - 1.0f32;
+        if absf(s2) > 0.00001f32 { return 6u64; }
+        if dir_cos(d) <= 0.0f32 { return 7u64; }
+        if d > 0u64 {
+            if dir_sin(d) <= dir_sin(d - 1u64) { return 8u64; }
+        }
+    }
+    let mut ball: Ball = Ball { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, stuck: true };
+    launch(ball, 20.0f32, 6u64);
+    if ball.stuck || ball.vx != 0.0f32 || ball.vy != -20.0f32 { return 9u64; }
+    launch(ball, 20.0f32, 12u64);
+    if ball.vy >= 0.0f32 || ball.vx <= 0.0f32 { return 10u64; }
+    arena mem(256u64) {
+        let d: MutSlice<f32> = mem.alloc_slice::<f32>(8u64);
+        d[0] = 0.1f32;
+        d[1] = 0.3f32;
+        d[2] = 0.2f32;
+        d[3] = 0.3f32;
+        d[4] = -1.0f32;
+        d[5] = 0.0f32;
+        d[6] = 0.25f32;
+        d[7] = 0.3f32;
+        if widest(d) != 1u64 { return 11u64; }
+        d[6] = 2.5f32;
+        if widest(d) != 6u64 { return 12u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_block_depth_matches_single_bricks() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let depth: MutSlice<f32> = mem.alloc_slice::<f32>(8u64);
+        // A row of eight bricks 4 wide and 4 tall, side by side from x = 0.
+        for s in 0..8u64 {
+            x0[s] = (s as f32) * 4.0f32;
+            x1[s] = ((s + 1u64) as f32) * 4.0f32;
+            y0[s] = 10.0f32;
+            y1[s] = 14.0f32;
+        }
+        for s in 8u64..BRICK_CAP {
+            x0[s] = GONE;
+            x1[s] = GONE + BRICK_W;
+            y0[s] = GONE;
+            y1[s] = GONE + BRICK_H;
+        }
+        // A ball at (5.5, 13.5) spans x 5..6 and y 13..14: it reaches 1.0 into brick 1,
+        // whose right edge is at 8, and touches nothing else (brick 0 ends at 4, brick 2
+        // starts at 8).
+        let bx: f32 = 5.5f32;
+        let ball_y: f32 = 13.5f32;
+        let best: f32 = block_depth(x0, x1, y0, y1, 0u64, bx, ball_y, RADIUS, depth);
+        let mut want: f32 = -1.0e9f32;
+        for s in 0..8u64 {
+            let d: f32 = brick_depth(x0, x1, y0, y1, s, bx, ball_y, RADIUS);
+            if depth[s] != d { return 1u64; }
+            if d > want {
+                want = d;
+            }
+        }
+        if best != want || best != 1.0f32 { return 2u64; }
+        if widest(depth) != 1u64 { return 3u64; }
+        if depth[0] != -1.0f32 || depth[2] != -2.0f32 { return 10u64; }
+        // At (7.5, 13.5) it touches brick 2 exactly: a depth of 0 is no hit.
+        let edge: f32 = block_depth(x0, x1, y0, y1, 0u64, 7.5f32, 13.5f32, RADIUS, depth);
+        if edge != 1.0f32 || depth[2] != 0.0f32 { return 4u64; }
+        // In the middle of brick 3: its whole half-size either way, the neighbours left behind.
+        let mid: f32 = block_depth(x0, x1, y0, y1, 0u64, 14.0f32, 12.0f32, RADIUS, depth);
+        if mid != 1.0f32 { return 5u64; }
+        if widest(depth) != 3u64 { return 6u64; }
+        if depth[2] != -1.5f32 || depth[4] != -1.5f32 { return 11u64; }
+        // Far away: nothing touches.
+        let none: f32 = block_depth(x0, x1, y0, y1, 0u64, 2.0f32, 30.0f32, RADIUS, depth);
+        if none >= 0.0f32 { return 7u64; }
+        // The second block is gone.
+        let gone: f32 = block_depth(x0, x1, y0, y1, 8u64, 2.0f32, 12.0f32, RADIUS, depth);
+        if gone >= 0.0f32 { return 8u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_ball_bounces_off_walls_and_costs_lives() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let hp: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let most: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let depth: MutSlice<f32> = mem.alloc_slice::<f32>(8u64);
+        let mut tally: Tally = Tally { score: 0u64, lives: LIVES, left: 0u64, level: 1u64 };
+        let mut fx: Fx = Fx { hit: 0u64, broke: 0u64, x: 0.0f32, y: 0.0f32, value: 0u64, lost: 0u64, paddle: 0u64, wall: 0u64 };
+        load_level(LEVEL_1, x0, x1, y0, y1, hp, most, tally);
+        let paddle: Paddle = Paddle { x: 27.0f32 };
+        let mut ball: Ball = Ball { x: 0.6f32, y: 20.0f32, vx: -30.0f32, vy: 0.0f32, stuck: false };
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if ball.x != RADIUS || ball.vx != 30.0f32 || fx.wall != 1u64 { return 1u64; }
+        ball.x = 63.4f32;
+        ball.vx = 30.0f32;
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if ball.x != 63.5f32 || ball.vx != -30.0f32 { return 2u64; }
+        ball.x = 30.0f32;
+        ball.y = 0.6f32;
+        ball.vx = 0.0f32;
+        ball.vy = -30.0f32;
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if ball.y != RADIUS || ball.vy != 30.0f32 { return 3u64; }
+        // Through the floor: a life goes, the ball rests on the paddle.
+        ball.y = 43.9f32;
+        ball.vy = 30.0f32;
+        ball.x = 5.0f32;
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.lost != 1u64 || tally.lives != LIVES - 1u64 { return 4u64; }
+        if !ball.stuck || ball.x != 32.0f32 || ball.y != PADDLE_Y - RADIUS { return 5u64; }
+        // A resting ball stays on the paddle, whatever its speed.
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.hit != 0u64 || fx.lost != 0u64 || !ball.stuck { return 6u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_paddle_aims_the_ball() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let hp: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let most: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let depth: MutSlice<f32> = mem.alloc_slice::<f32>(8u64);
+        let mut tally: Tally = Tally { score: 0u64, lives: LIVES, left: 0u64, level: 1u64 };
+        let mut fx: Fx = Fx { hit: 0u64, broke: 0u64, x: 0.0f32, y: 0.0f32, value: 0u64, lost: 0u64, paddle: 0u64, wall: 0u64 };
+        load_level(LEVEL_1, x0, x1, y0, y1, hp, most, tally);
+        let paddle: Paddle = Paddle { x: 27.0f32 };
+        let speed: f32 = level_speed(1u64);
+        let mut ball: Ball = Ball { x: 0.0f32, y: PADDLE_Y - RADIUS + 0.2f32, vx: 0.0f32, vy: 20.0f32, stuck: false };
+        // The middle: straight up.
+        ball.x = 32.0f32;
+        step_ball(ball, paddle, speed, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.paddle != 1u64 { return 1u64; }
+        if ball.vx != 0.0f32 || ball.vy != -speed { return 2u64; }
+        // The left edge: far to the left.
+        ball.x = 27.6f32;
+        ball.y = PADDLE_Y - RADIUS + 0.2f32;
+        ball.vy = 20.0f32;
+        step_ball(ball, paddle, speed, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if ball.vx != speed * dir_sin(0) || ball.vy != -(speed * dir_cos(0)) { return 3u64; }
+        // The right part: to the right.
+        ball.x = 33.4f32;
+        ball.y = PADDLE_Y - RADIUS + 0.2f32;
+        ball.vy = 20.0f32;
+        step_ball(ball, paddle, speed, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if ball.vx <= 0.0f32 || ball.vy >= 0.0f32 { return 4u64; }
+        // A ball below the paddle is left alone.
+        ball.x = 30.0f32;
+        ball.y = PADDLE_Y + PADDLE_H + 0.1f32;
+        ball.vy = 20.0f32;
+        fx.paddle = 0u64;
+        if ball.y > FIELD_TOP { return 5u64; }
+        step_ball(ball, paddle, speed, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.paddle != 0u64 { return 6u64; }
+        // The paddle stays inside the field.
+        let mut moved: Paddle = Paddle { x: 1.0f32 };
+        move_paddle(moved, -PADDLE_STEP);
+        if moved.x != 0.0f32 { return 7u64; }
+        move_paddle(moved, 1000.0f32);
+        if moved.x != (FIELD_W as f32) - PADDLE_W { return 8u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_bricks_take_hits_and_break() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let hp: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let most: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let depth: MutSlice<f32> = mem.alloc_slice::<f32>(8u64);
+        let mut tally: Tally = Tally { score: 0u64, lives: LIVES, left: 0u64, level: 1u64 };
+        let mut fx: Fx = Fx { hit: 0u64, broke: 0u64, x: 0.0f32, y: 0.0f32, value: 0u64, lost: 0u64, paddle: 0u64, wall: 0u64 };
+        // Level 1 has 6 + 6 + 6 + 2 bricks of one or two hits.
+        load_level(LEVEL_1, x0, x1, y0, y1, hp, most, tally);
+        if tally.left != 20u64 { return 1u64; }
+        // Brick 9 is row 1, column 1 of the field: x 8..16, y 4..8, one hit. The row
+        // below it holds the two-hit bricks, brick 18 among them.
+        if x0[9] != 8.0f32 || x1[9] != 16.0f32 || y0[9] != 4.0f32 || y1[9] != 8.0f32 { return 2u64; }
+        if hp[9] != 1u8 || hp[18] != 2u8 || hp[0] != 0u8 || y0[0] != GONE { return 3u64; }
+        let paddle: Paddle = Paddle { x: 27.0f32 };
+        let mut ball: Ball = Ball { x: 12.0f32, y: 8.6f32, vx: 0.0f32, vy: -30.0f32, stuck: false };
+        // From below: the one-hit brick breaks and the ball turns away downwards.
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.hit != 1u64 || fx.broke != 1u64 { return 4u64; }
+        if hp[9] != 0u8 || y0[9] != GONE { return 5u64; }
+        if tally.left != 19u64 || tally.score != 10u64 { return 6u64; }
+        if ball.vy != 30.0f32 || ball.y != 8.0f32 + RADIUS { return 7u64; }
+        if fx.x != 12.0f32 || fx.y != 6.0f32 { return 8u64; }
+        // A two-hit brick takes one hit and stays.
+        ball.x = 20.0f32;
+        ball.y = 12.6f32;
+        ball.vy = -30.0f32;
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.hit != 1u64 || fx.broke != 0u64 || hp[18] != 1u8 { return 9u64; }
+        if tally.left != 19u64 || tally.score != 10u64 { return 10u64; }
+        if ball.vy != 30.0f32 || ball.y != 12.5f32 { return 16u64; }
+        // From the side, into brick 10 past the gap brick 9 left: the ball turns around along x.
+        ball.x = 15.6f32;
+        ball.y = 6.0f32;
+        ball.vx = 30.0f32;
+        ball.vy = 0.0f32;
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.hit != 1u64 || fx.broke != 1u64 || hp[10] != 0u8 { return 11u64; }
+        if ball.vx != -30.0f32 || ball.x != 15.5f32 || ball.y != 6.0f32 { return 17u64; }
+        if tally.left != 18u64 || tally.score != 20u64 { return 18u64; }
+        // Steel is hit but keeps its hits and is not counted.
+        load_level(LEVEL_2, x0, x1, y0, y1, hp, most, tally);
+        if hp[27] != STEEL || most[27] != STEEL { return 12u64; }
+        if tally.left != 30u64 { return 13u64; }
+        ball.x = 28.0f32;
+        ball.y = 16.4f32;
+        ball.vx = 0.0f32;
+        ball.vy = -30.0f32;
+        step_ball(ball, paddle, 30.0f32, x0, x1, y0, y1, hp, most, tally, fx, depth);
+        if fx.hit != 1u64 || fx.broke != 0u64 || hp[27] != STEEL { return 14u64; }
+        if tally.left != 30u64 || ball.vy != 30.0f32 { return 15u64; }
+        if ball.y != 16.5f32 { return 19u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_particles_and_popups_move() -> u64 effect(pure) {
+    arena mem(8192u64) {
+        let px: MutSlice<f32> = mem.alloc_slice::<f32>(PART_CAP);
+        let py: MutSlice<f32> = mem.alloc_slice::<f32>(PART_CAP);
+        let vx: MutSlice<f32> = mem.alloc_slice::<f32>(PART_CAP);
+        let vy: MutSlice<f32> = mem.alloc_slice::<f32>(PART_CAP);
+        let life: MutSlice<f32> = mem.alloc_slice::<f32>(PART_CAP);
+        for i in 0..PART_CAP {
+            px[i] = 0.0f32;
+            py[i] = 0.0f32;
+            vx[i] = 0.0f32;
+            vy[i] = 0.0f32;
+            life[i] = 0.0f32;
+        }
+        let mut rnd: u64 = 7u64;
+        spawn_burst(12.0f32, 6.0f32, BURST, px, py, vx, vy, life, rnd);
+        let mut alive: u64 = 0u64;
+        for i in 0..PARTICLES {
+            if life[i] > 0.0f32 {
+                alive = alive +% 1u64;
+                if px[i] != 12.0f32 || py[i] != 6.0f32 { return 1u64; }
+                if vy[i] >= 0.0f32 { return 2u64; }
+            } else {
+                if life[i] != 0.0f32 { return 3u64; }
+            }
+        }
+        if alive != BURST { return 4u64; }
+        let mut want_py: f32 = py[0];
+        let mut want_vy: f32 = vy[0];
+        let mut want_px: f32 = px[0];
+        let mut want_life: f32 = life[0];
+        for _t in 0..5u64 {
+            move_particles(px, py, vx, vy, life, 0.02f32);
+            want_py = want_py + want_vy * 0.02f32;
+            want_vy = want_vy + GRAVITY * 0.02f32;
+            want_px = want_px + vx[0] * 0.02f32;
+            want_life = want_life - 0.02f32;
+        }
+        // Within rounding: the kernel fuses the multiply and the add, the sums here do not.
+        if absf(py[0] - want_py) > 0.001f32 || absf(vy[0] - want_vy) > 0.001f32 { return 5u64; }
+        if absf(px[0] - want_px) > 0.001f32 { return 13u64; }
+        if absf(life[0] - want_life) > 0.0001f32 { return 6u64; }
+        // The resting ones only spent life.
+        if px[PARTICLES - 1u64] != 0.0f32 || life[PARTICLES - 1u64] >= 0.0f32 { return 7u64; }
+        let popups: Table<Popup> = mem.alloc_table::<Popup>(POPUPS);
+        for i in 0..POPUPS {
+            popups[i].x = 0.0f32;
+            popups[i].y = 0.0f32;
+            popups[i].life = 0.0f32;
+            popups[i].value = 0u64;
+        }
+        spawn_popup(popups, 12.0f32, 6.0f32, 30u64);
+        if popups[0].life != 0.9f32 || popups[1].life != 0.0f32 { return 8u64; }
+        if popups[0].value != 30u64 { return 12u64; }
+        rise_popups(POPUPS, 0.1f32, popups);
+        if absf(popups[0].y - 5.1f32) > 0.0001f32 || popups[0].x != 12.0f32 { return 9u64; }
+        if absf(popups[0].life - 0.8f32) > 0.0001f32 { return 10u64; }
+        spawn_popup(popups, 4.0f32, 2.0f32, 10u64);
+        if popups[1].x != 4.0f32 || popups[1].y != 2.0f32 { return 11u64; }
+    }
+    return 0u64;
+}
+
+// The game playing itself for `frames` frames: the paddle follows the ball and every
+// resting ball is launched. Returns how many balls fell through the floor.
+fn demo_frames(frames: u64,
+               ball: inout Ball, paddle: inout Paddle, x0: inout MutSlice<f32>, x1: inout MutSlice<f32>,
+               y0: inout MutSlice<f32>, y1: inout MutSlice<f32>, hp: inout MutSlice<u8>, most: inout MutSlice<u8>,
+               tally: inout Tally, fx: inout Fx, depth: inout MutSlice<f32>, rnd: inout u64) -> u64 effect(pure)
+    requires(x0.len >= BRICK_CAP)
+    requires(x1.len == x0.len)
+    requires(y0.len == x0.len)
+    requires(y1.len == x0.len)
+    requires(hp.len >= x0.len)
+    requires(most.len >= x0.len)
+    requires(depth.len >= 8u64)
+    requires(tally.level > 0u64)
+{
+    // Fixed here: the level does not change while this runs.
+    let speed: f32 = level_speed(tally.level);
+    let mut f: u64 = 0u64;
+    let mut lost: u64 = 0u64;
+    while f < frames {
+        track_ball(paddle, ball, TRACK_STEP);
+        if ball.stuck {
+            launch(ball, speed, 4u64 + random_below(5u64, rnd));
+        }
+        for _s in 0..SUBSTEPS {
+            step_ball(ball, paddle, speed, x0, x1, y0, y1, hp, most, tally, fx, depth);
+            if fx.lost > 0u64 {
+                lost = lost +% 1u64;
+            }
+        }
+        f = f +% 1u64;
+    }
+    return lost;
+}
+
+@test
+fn test_the_game_plays_itself() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        let x0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let x1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y0: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let y1: MutSlice<f32> = mem.alloc_slice::<f32>(BRICK_CAP);
+        let hp: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let most: MutSlice<u8> = mem.alloc_slice::<u8>(BRICK_CAP);
+        let depth: MutSlice<f32> = mem.alloc_slice::<f32>(8u64);
+        let mut tally: Tally = Tally { score: 0u64, lives: LIVES, left: 0u64, level: 1u64 };
+        let mut fx: Fx = Fx { hit: 0u64, broke: 0u64, x: 0.0f32, y: 0.0f32, value: 0u64, lost: 0u64, paddle: 0u64, wall: 0u64 };
+        load_level(LEVEL_1, x0, x1, y0, y1, hp, most, tally);
+        // Set again for the prover: after the `inout` call it no longer knows (#23).
+        tally.level = 1u64;
+        let mut ball: Ball = Ball { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, stuck: true };
+        let mut paddle: Paddle = Paddle { x: 27.0f32 };
+        let mut rnd: u64 = 42u64;
+        if demo_frames(600u64, ball, paddle, x0, x1, y0, y1, hp, most, tally, fx, depth, rnd) != 0u64 { return 1u64; }
+        // Some bricks broke, each for its hits, and the count follows.
+        if tally.score == 0u64 || tally.lives != LIVES { return 2u64; }
+        if tally.left >= 20u64 { return 3u64; }
+        // The ball is still in the field, moving at its speed.
+        if ball.x < RADIUS || ball.x > (FIELD_W as f32) - RADIUS { return 4u64; }
+        if ball.y < RADIUS { return 5u64; }
+        if ball.stuck { return 6u64; }
+        let s2: f32 = ball.vx * ball.vx + ball.vy * ball.vy - SPEED0 * SPEED0;
+        if absf(s2) > 0.01f32 { return 7u64; }
+        // Broken bricks are gone and count for their hits.
+        let mut broken: u64 = 0u64;
+        let mut worth: u64 = 0u64;
+        for s in 0..BRICKS {
+            if y0[s] == GONE {
+                if most[s] > 0u8 {
+                    broken = broken +% 1u64;
+                    worth = worth +% 10u64 * (most[s] as u64);
+                }
+            }
+        }
+        if worth != tally.score { return 8u64; }
+        if 20u64 -% broken != tally.left { return 9u64; }
+    }
+    return 0u64;
+}
