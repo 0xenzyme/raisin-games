@@ -6,22 +6,50 @@
 
 | Issue | 现象 | 游戏侧现状 |
 | --- | --- | --- |
-| [#10](https://github.com/weiyangzen/raisin/issues/10) | 没有 `main` 时 `raisin build` 和 `raisin check` 仍然成功，生成的 ELF 会调用排在最前的函数 | 只有 `@test` 的模块不要拿去 build；可玩主路径靠 `scripts/linux-smoke.sh` 核对产物 |
-| [#11](https://github.com/weiyangzen/raisin/issues/11) | `requires(...)` 里的常量表达式（`COLS * ROWS`、`2u64 * CELLS`）被证明器静默忽略，写成单个常量名或字面量才生效 | core 模块用 `@verify(checked)`；要写 `requires` 时先把表达式定义成一个 `const` |
-| [#12](https://github.com/weiyangzen/raisin/issues/12) | `strict` 模式证不了运行时宽度的二维下标 `t[y * cols + x]` | 棋盘类代码用 `@verify(checked)` |
-| [#13](https://github.com/weiyangzen/raisin/issues/13) | `--cache-dir` 的缓存 key 不含编译器版本，升级编译器后会返回旧编译器的产物 | 不使用 `--cache-dir` |
-| [#14](https://github.com/weiyangzen/raisin/issues/14) | `&&`、`||` 不短路，`i < n && a[i] == x` 右边的读取照样执行，越界即 trap | 守卫用嵌套 `if`，不把切片读取放在 `&&`、`||` 右侧 |
-| [#15](https://github.com/weiyangzen/raisin/issues/15) | `raisin test` 不说测试为什么 trap，编译错误只打印 Debug 结构 | 测试 trap 时用 `raisin run <file> --ref` 跑同样的调用拿原因 |
-| [#16](https://github.com/weiyangzen/raisin/issues/16) | `ensures(...)` 调用方用不上；返回常量时自己也证不过 | 需要的事实（如 `RingBuf::new` 的 `cap > 0`）在调用处用显式检查重述 |
-| [#17](https://github.com/weiyangzen/raisin/issues/17) | RefEval 的递归调用上限是 64 层，递归写法在 `raisin run --ref` 和 `raisin test` 里 trap | 递归算法写成循环加显式队列（扫雷漫延用 `RingBuf`）；macOS 上只跑 RefEval，递归代码没法用 `raisin test` 回归 |
-| [#18](https://github.com/weiyangzen/raisin/issues/18) | `const` 的类型标注不检查：`const X: u64 = b"xy";` 能编译，`const X: u8 = 300;` 截断成 44 | 还没撞上；常量标注按字面量的真实类型写，不指望标注做转换 |
-| [#19](https://github.com/weiyangzen/raisin/issues/19) | O2/O3 误编译：比较得到的 bool 第一次用在 `if` 里时，后端把比较融进分支、不再给 bool 赋值，之后再用它读到的是没写过的寄存器 | 要判断多次的条件在每个 `if` 处直接写比较（如 `path_len > 0i64`），或用 `u64` 标志。`--opt O0` 下正确；macOS 上的 `raisin test` 发现不了，靠 `scripts/linux-smoke.sh` |
-| [#20](https://github.com/weiyangzen/raisin/issues/20) | strict 模式证不了常量起点的尾部子切片：`requires(s.len >= 12u64)` 下 `s[6..]`、`s[6..s.len]` 报 `E_SUBSLICE_BOUNDS_UNPROVEN` | 尾部子切片写上字面量上界（`full[6..12u64]`），或起点用变量并加守卫 |
-| [#21](https://github.com/weiyangzen/raisin/issues/21) | 契约里不能写结构体字段：`requires(self.w > 0u64)` 报 `E_CONTRACT_UNSUPPORTED` | 持有棋盘的结构体，其方法一律 `@verify(checked)` |
+| [#23](https://github.com/weiyangzen/raisin/issues/23) | `ensures` 不能提及 `inout` 参数（`E_CONTRACT_UNSUPPORTED`）；`inout` 调用之后，调用方忘掉该结构体的全部字段事实。上游计划在 v0.11 支持 | 持有棋盘的结构体，方法仍是 `@verify(checked)`。#12、#21 的修复因此只用在测试和探针里 |
+| [#26](https://github.com/weiyangzen/raisin/issues/26) | 同一个乘积只记第一条下界：`requires(a.len >= w * h) requires(b.len >= w * h)` 的第二条不参与证明 | 多块同形网格的棋盘正好踩中。绕法：第二块写等长约束 `requires(b.len == a.len)` |
+| [#27](https://github.com/weiyangzen/raisin/issues/27) | 整数转换丢失范围：`if nx >= (t.len as i64) { return; }` 之后 `t[nx as u64]` 仍证不出 | 带符号的邻居坐标（`step`、`undo`、`neighbor`）及其调用方保持 `@verify(checked)` |
+| [#28](https://github.com/weiyangzen/raisin/issues/28) | 带载荷的枚举不能写 `==`、`!=`，连和不含载荷的变体比较也报 `E_BINOP_INVALID_TYPE` | 用 `match`。见下面“语言上要注意的写法” |
+| [#29](https://github.com/weiyangzen/raisin/issues/29) | 偏移下标证不出来：`requires(t.len >= start + 5u64)` 只推出 `start < t.len`，`t[start + 1u64]` 报 `E_ARITH_OVERFLOW` 和 `E_BOUNDS_UNPROVEN`。运行时守卫没用，带减法的契约（`t.len - start >= 5u64`）是 `E_CONTRACT_UNSUPPORTED`，两个变量相减做下标（`t[i - lo]`）也证不出。减字面量可以 | 先取子切片，按子切片的长度守卫，再在子切片里下标（猜单词的 `part` 加 `same_text`）；差值下标先绑定再守卫 |
+| [#30](https://github.com/weiyangzen/raisin/issues/30) | 由标志控制的循环里，守卫下修改的计数器回到循环头就被放宽到整个范围：`while go { f(n); if n < 5u64 { n = n + 1u64; } }` 证不出 `f` 的前置条件。语言里没有写循环不变量的地方 | 守卫写成 `while` 条件、循环头夹一次，或改成提前 `break`/`return`。猜单词的 `render` 自己把 `rows` 夹到 `TRIES` 以内 |
+| [#31](https://github.com/weiyangzen/raisin/issues/31) | 同一个常量乘积 `A * B` 算两次，第二次只知道在 `[0, A * B]` 里：两次 `alloc_slice(A * B)` 的第二块没有可证的长度 | 把乘积定义成 `const`（猜单词的 `HISTORY_LEN`），或者写字面量 |
+
+#29–#31 是做猜单词时在 v0.10 上撞到的，issue 里带了 `platform/raisin_prove_opt/src/prover.rs` 的位置。
 
 ## 已解决
 
-我们提的 #1–#5 都在上游 v0.4（`b62b68f`）解决，2026-12-25 复查实测后，游戏已改回正式 API：
+### v0.10（`cf71156`）
+
+#22 在提交当天就修了。2026-12-26 用 14 个矩阵用例（切片参数与函数返回的切片 × 六种比较 × 经由局部变量）复查，全部可证，真正的反例（`len == 5` 取 `s[11]`、`len == 12` 取 `s[12]`）仍被拒：
+
+| Issue | 当初的现象 | 现在的写法 |
+| --- | --- | --- |
+| [#22](https://github.com/weiyangzen/raisin/issues/22) | 对切片长度的守卫只有 `<` 和 `>=` 被用上；v0.9 还丢了 v0.8 能证的调用结果情形 | 六种比较都能用，`let n: u64 = s.len;` 之后再判断也行。推箱子测试改回 `if full.len != 12u64 { return 2u64; }` |
+
+v0.10 还顺带修了两条我们记下但没提的：内联的负数字面量现在有区间（`return -1i64` 能证 `ensures(result < 0i64)`，`f(-5i64)` 能满足 `requires(k < 0i64)`）；`a % b`、`a / b` 不超过 `a` 也能证了。v0.10 同时带来一条破坏性变更，见 #28。
+
+### v0.9（`50bc2ae`）
+
+我们提的 #10–#21 都在 v0.9 解决。2026-12-26 用 v0.8（`0c62cec`）和新版逐个重跑原始复现（RefEval、Linux x86-64 原生、机器码），并补了“必须仍然拒绝”的反例，没有发现放行不该放的。游戏已改回正式 API：
+
+| Issue | 当初的现象 | 现在的写法 |
+| --- | --- | --- |
+| [#10](https://github.com/weiyangzen/raisin/issues/10) | 没有 `main` 时 `raisin build` 仍然成功，ELF 调用排在最前的函数 | `raisin build`（非 `--emit obj`）和 `raisin run` 报 `E_NO_MAIN`；`raisin check`、`--emit obj`、`raisin test` 照常接受没有 `main` 的模块 |
+| [#11](https://github.com/weiyangzen/raisin/issues/11) | `requires(...)` 里的常量表达式被证明器静默忽略 | 契约里直接写常量表达式，如 `requires(file.len >= LEVEL_CAP *% 8u64)`；翻译不了的形状报 `E_CONTRACT_UNSUPPORTED`，不再静默丢弃 |
+| [#12](https://github.com/weiyangzen/raisin/issues/12) | strict 模式证不了运行时宽度的 `t[y * cols + x]` | `requires(t.len >= w * h) requires(x < w) requires(y < h)` 证明 `t[y * w + x]` 和 `t[y *% w +% x]`。契约里的符号 `*%` 被拒，要写 `*` |
+| [#13](https://github.com/weiyangzen/raisin/issues/13) | `--cache-dir` 的缓存 key 不含编译器版本 | key 含编译器指纹、包版本、优化级别、CPU 特性和 `--symbols`，可以放心用 `--cache-dir` |
+| [#14](https://github.com/weiyangzen/raisin/issues/14) | `&&`、`\|\|` 不短路，右边的读取照样执行，越界即 trap | 正常写 `if j == self.cells() \|\| self.open[j] == OPEN`；strict 模式也把左侧当守卫 |
+| [#15](https://github.com/weiyangzen/raisin/issues/15) | `raisin test` 不说测试为什么 trap，编译错误只打印 Debug 结构 | FAIL 行带 trap 原因；编译错误带源码行和插入符，每个只打一遍 |
+| [#16](https://github.com/weiyangzen/raisin/issues/16) | `ensures(...)` 调用方用不上；返回常量时自己也证不过 | 调用方能用 `ensures`：扫雷的 `clamp` 写上 `ensures(result >= lo) ensures(result <= hi)`，`RingBuf::new` 的 `cap > 0` 直接证出。也支持 `result.len == n` |
+| [#17](https://github.com/weiyangzen/raisin/issues/17) | RefEval 递归上限 64 层，递归代码没法用 `raisin test` 回归 | 递归可以跑在 `raisin run --ref` 和 `raisin test` 里；默认上限 8192，`--recursion-limit N` 可调 |
+| [#18](https://github.com/weiyangzen/raisin/issues/18) | `const` 的类型标注不检查 | `const` 和 `let` 一样检查：类型不符是 `E_TYPE_MISMATCH`，越界是 `E_LIT_OVERFLOW`，错误指在声明处 |
+| [#19](https://github.com/weiyangzen/raisin/issues/19) | O2/O3 误编译：比较得到的 bool 第二次读是没写过的寄存器 | 直接用 bool 标志，如 `let has_file: bool = path_len > 0i64;`；O0、O2、O3 都对 |
+| [#20](https://github.com/weiyangzen/raisin/issues/20) | strict 模式证不了常量起点的尾部子切片 | `requires(s.len >= 12u64)` 下 `s[6..]`、`s[6..s.len]` 直接可证 |
+| [#21](https://github.com/weiyangzen/raisin/issues/21) | 契约里不能写结构体字段 | `requires(x < self.w) requires(self.w * self.h <= self.cells.len)` 可写，方法体在 strict 模式下可证。`inout` 方法的调用方见 #23 |
+
+### v0.4（`b62b68f`）
+
+我们提的 #1–#5 在 v0.4 解决，2026-12-25 复查实测后，游戏已改回正式 API：
 
 | Issue | 当初的现象 | 现在的写法 |
 | --- | --- | --- |
@@ -31,12 +59,30 @@
 | [#4](https://github.com/weiyangzen/raisin/issues/4) | 跨模块同名 `const` 报 `E_DUP_CONST` | 常量按模块隔离，不需要再回避同名 |
 | [#5](https://github.com/weiyangzen/raisin/issues/5) | `stdlib::` 依赖 CWD / 入口文件向上查找 `stdlib/` | 在任意目录调用编译器；要指定时用 `--stdlib` 或 `RAISIN_STDLIB` |
 
+## 还没提上游的
+
+下面这些都有最小复现，都不挡游戏运行。提不提、先提哪个，开工时定。
+
+### 复查扫雷、推箱子时看到的
+
+2026-12-26 拿扫雷的 `Board` 和推箱子的 `Level` 逐个方法试了 strict 模式。字段契约本身好用：`Level` 的 `idx`、`wall`、`goal`、`has_box`、`solved`、`stuck`、`box_fingerprint` 和 `Board` 的 `idx`、`mine_at`、`mine_count`、`hidden_safe`、`reset` 都能证过。但方法一带上 `requires`，同文件里就有 20 处调用点证不过（#23），所以棋盘方法暂不切换。剩下的方法卡在 #26、#27 和下面几处：
+
+- `y != 0` 不会变成 `y >= 1`：`y == 0u64 || t[y -% 1u64]` 证不出，等价的 `y < 1u64 ||` 可以。`stuck` 的边界判断是这个形状。
+- 循环上界经由辅助函数时和乘积无关：`0..self.cells()` 证不出，要写成 `0..(self.cols *% self.rows)`。
+- 契约里变量乘字面量（`requires(t.len >= w * 2u64)`）是 `E_CONTRACT_UNSUPPORTED`，`w + 2u64` 则可以。把乘积定义成 `const` 能绕开。
+- `requires(i < w * h)`（变量和乘积比较）也是 `E_CONTRACT_UNSUPPORTED`，只有 `len >= w * h` 这种形状受支持。
+- 契约里不回绕的常量表达式溢出 u64 时不报错：`requires(t.len >= H * 4u64)`（`H` 为 2^62）被折成 2^64，函数变得不可调用，调用处只报 `E_PRECONDITION_UNPROVEN`。同一个表达式写在 `const` 里是 `E_LIT_OVERFLOW`，写在函数体里是 `E_ARITH_OVERFLOW`。
+
 ## 用这些 API 时注意
 
 - `os::stdin_raw` 只关了 ICANON 和 ECHO，ISIG 还开着。Ctrl-C 杀掉游戏后终端仍是 raw，所以 `scripts/play.sh` 保留恢复终端的 trap。
 - stdin 不是终端时 `os::stdin_raw(true)` 返回 `-25`（ENOTTY）。游戏要检查返回值并退出；否则 `os::stdin_read_timeout` 会立即返回 0，主循环空转。
-- 方向键是 `ESC [ X` 三个字节。`read_key` 每次只取一个字节，在只读到 ESC 时会再等一小会儿：连发的按键逐个解码，单独的 ESC 才是退出。
+- `os::read_file` 装不下时截到缓冲区大小，返回值正好等于 `buf.len` 时分不清“正好装满”和“被截断”。猜单词把它当过长处理，退出码 2。
+- 方向键是 `ESC [ X` 三个字节。`read_press` 每次只取一个字节，读到 ESC 后会再等一小会儿（`ESC_WAIT_MS`）：连发的按键逐个解码，单独的 ESC 才是一个键。
 - 函数返回的 `Slice<u8>` 和 `inout` 切片一起传参前要 `disjoint_check(a, b);`，直接写字面量则不用。
+- `raisin build` 现在要求入口模块有 `main`。只有 `@test` 的模块用 `raisin test` 跑；要原生产物就加 `--emit obj`。
+- 契约检查器只认几种形状，其余都报 `E_CONTRACT_UNSUPPORTED`。能写的：切片长度和“变量加减字面量或具名常量”比较（`t.len >= a + 5u64`、`a + 5u64 <= t.len`）；两个变量相等（`a == b`、`a == t.len`）；纯常量表达式（`*` 和 `*%` 都行）；二维表的形状 `t.len >= w * h` 配 `x < w`、`y < h`。不能写的：带变量的 `*`（连 `w * 8u64` 也不行）、两个变量相加减、`==` 或 `<` 里带算术、带变量的回绕运算。能写的 `t.len >= a + 5u64` 也只推出 `a < t.len`，见 #29。
+- `@verify(checked)` 的函数也要在调用处证明被调方的 `requires`。循环里会变的计数器（行数、已输入的字母数）证不了，要么让被调方自己夹住（#30），要么用精确的等值判断，比如 `if typed_len != WORD_LEN { ... } else { typed[0..typed_len] }`。
 
 ## 语言上要注意的写法
 
@@ -46,8 +92,12 @@
 - 关联函数要写成 `RingBuf::<u64>::new(...)`；`RingBuf<u64>::new(...)` 是语法错误。
 - 泛型只接受基础类型（`E_GENERIC_CONSTRAINT`）：没有 `Option<枚举>`、`ArenaBuf<结构体>`。"可能是某个枚举"的返回值改用 `inout` 参数加 `bool` 返回值。
 - `str::str_fmt_u64` 要求 `dst.len >= 24`，每个调用方都要在自己的 `requires` 里重述，否则 `E_PRECONDITION_UNPROVEN`。
+- 被调方的 `requires` 在调用处一律检查，调用方是 `@verify(checked)` 也不例外。
+- `RingBuf::push` 带 `@must_use`，返回值要接住，或者写 `let _ = ...`。
+- 带载荷的枚举（只要有一个变体带数据）不能写 `==`、`!=`，和单元变体比较也不行（`E_BINOP_INVALID_TYPE`，见 #28）；用 `match`。v0.10 之前这个写法能编译，但 RefEval 里恒为“相等”，`x != Action::Quit` 这样的测试行在 macOS 上一直是空转的。
 - 会改的绑定必须写 `let mut`（`E_IMMUT_ASSIGN`）。
-- 编译不过时用 `raisin check <file>` 看格式化的诊断（见 #15）。
+- 字符串字面量不能靠相邻拼接（解析错误），`const` 切片也不能用 `+` 拼起来。字面量里可以直接写真实换行：猜单词的多行词表就是一个跨行的 `Slice<u8>` 字面量。
+- strict 模式下从偏移处读切片，先取子切片再按它的长度守卫（#29）。
 
 ## 提 issue 时写清
 

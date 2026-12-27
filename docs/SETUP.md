@@ -34,7 +34,7 @@ export RAISIN=$PWD/targets/x86_backend/raisin_x86/target/release/raisin
 ```bash
 cd /path/to/raisin-games
 export RAISIN=/path/to/raisin/targets/x86_backend/raisin_x86/target/release/raisin
-$RAISIN test common tetris snake g2048 minesweeper sokoban
+$RAISIN test common tetris snake g2048 minesweeper sokoban wordguess
 $RAISIN build tetris/tetris.rsn -o /tmp/tetris --cpu scalar
 ```
 
@@ -46,7 +46,7 @@ $RAISIN build tetris/tetris.rsn -o /tmp/tetris --cpu scalar
 
 - 生成的是 Linux x86-64 静态 ELF，要在 Linux x86-64 上跑。
 - macOS 上 `raisin test` 只跑 RefEval（输出里 `NativeTest=0`），`raisin run <file> --ref` 同样走 RefEval，适合测纯逻辑；RefEval 不会把游戏画面打到终端。
-- 手边没有 Linux 机器时，`scripts/linux-smoke.sh` 会构建五款游戏，并在 Docker 的 Linux x86-64 容器里跑通主路径（演示、无终端、按键、暂停、重开、存档、退出）。它需要 Docker 开着 x86-64 转译；那是转译环境，不是真机。
+- 手边没有 Linux 机器时，`scripts/linux-smoke.sh` 会构建六款游戏，并在 Docker 的 Linux x86-64 容器里跑通主路径（演示、无终端、按键、暂停、重开、存档、文本输入、退出）。它需要 Docker 开着 x86-64 转译；那是转译环境，不是真机。
 - 可玩版要求 stdin 是终端，游戏会自己切 raw 模式并在退出时恢复。用 `scripts/play.sh /tmp/<game>` 启动，游戏被打断时它会恢复终端。
 
 各游戏自己的参数和按键写在对应目录的 README 里。

@@ -1,0 +1,1044 @@
+// Word-guessing logic: the word list, scoring a guess against the answer, and what
+// the guesses so far have shown about each letter.
+// Pure: no rendering, no input, no clock.
+module wordguess_core;
+
+const WORD_LEN: u64 = 5u64;
+const TRIES: u64 = 6u64;
+// Letters of all the rows of one game, one row after the other.
+const HISTORY_LEN: u64 = TRIES * WORD_LEN;
+
+// How a letter of a guess relates to the answer. A letter that has not been typed
+// yet is UNKNOWN, which is above the three so that it does not lose to them.
+const MISS: u8 = 0u8;
+const PRESENT: u8 = 1u8;
+const HIT: u8 = 2u8;
+const UNKNOWN: u8 = 3u8;
+
+// Common five-letter words, one per line (the literal spans lines). They are the
+// answers, and a guess has to be one of them.
+const WORDS: Slice<u8> = "ABOUT
+ABOVE
+ABUSE
+ACTOR
+ACUTE
+ADMIT
+ADOPT
+ADULT
+AFTER
+AGAIN
+AGENT
+AGREE
+AHEAD
+ALARM
+ALBUM
+ALERT
+ALIKE
+ALIVE
+ALLEY
+ALLOW
+ALONE
+ALONG
+ALTER
+ANGEL
+ANGER
+ANGLE
+ANGRY
+APART
+APPLE
+APPLY
+ARENA
+ARGUE
+ARISE
+ARRAY
+ASIDE
+ASSET
+AUDIO
+AUDIT
+AVOID
+AWAKE
+AWARD
+AWARE
+BADLY
+BAKER
+BASES
+BASIC
+BEACH
+BEGAN
+BEGIN
+BEING
+BELOW
+BENCH
+BIRTH
+BLACK
+BLAME
+BLANK
+BLAST
+BLIND
+BLOCK
+BLOOD
+BOARD
+BOOST
+BOOTH
+BOUND
+BRAID
+BRAIN
+BRAND
+BRAVE
+BREAD
+BREAK
+BREED
+BRICK
+BRIEF
+BRING
+BROAD
+BROKE
+BROWN
+BRUSH
+BUILD
+BUILT
+BUYER
+CABLE
+CANDY
+CARRY
+CATCH
+CAUSE
+CHAIN
+CHAIR
+CHALK
+CHAOS
+CHARM
+CHART
+CHASE
+CHEAP
+CHECK
+CHESS
+CHEST
+CHIEF
+CHILD
+CHOSE
+CIVIL
+CLAIM
+CLASS
+CLEAN
+CLEAR
+CLICK
+CLIMB
+CLOCK
+CLOSE
+CLOTH
+CLOUD
+COACH
+COAST
+COULD
+COUNT
+COURT
+COVER
+CRAFT
+CRANE
+CRASH
+CRAZY
+CREAM
+CRIME
+CROSS
+CROWD
+CROWN
+CRUDE
+CURVE
+CYCLE
+DAILY
+DANCE
+DATED
+DEALT
+DEATH
+DEBUT
+DELAY
+DEPTH
+DIRTY
+DOUBT
+DOZEN
+DRAFT
+DRAIN
+DRAMA
+DRANK
+DREAM
+DRESS
+DRILL
+DRINK
+DRIVE
+DROVE
+DYING
+EAGER
+EAGLE
+EARLY
+EARTH
+EERIE
+EIGHT
+ELITE
+EMPTY
+ENEMY
+ENJOY
+ENTER
+ENTRY
+EQUAL
+ERASE
+ERROR
+EVENT
+EVERY
+EXACT
+EXIST
+EXTRA
+FAITH
+FALSE
+FAULT
+FIBER
+FIELD
+FIFTH
+FIFTY
+FIGHT
+FINAL
+FIRST
+FIXED
+FLAME
+FLASH
+FLEET
+FLOOR
+FLOUR
+FLUID
+FOCUS
+FORCE
+FORTH
+FORTY
+FORUM
+FOUND
+FRAME
+FRANK
+FRAUD
+FRESH
+FRONT
+FROST
+FRUIT
+FULLY
+FUNNY
+GECKO
+GHOST
+GIANT
+GIVEN
+GLASS
+GLOBE
+GLOVE
+GOING
+GRACE
+GRADE
+GRAIN
+GRAND
+GRANT
+GRAPE
+GRASS
+GRAVE
+GREAT
+GREEN
+GREET
+GRIEF
+GROSS
+GROUP
+GROWN
+GUARD
+GUEST
+GUIDE
+HAPPY
+HARSH
+HASTE
+HEART
+HEAVY
+HELLO
+HENCE
+HONEY
+HORSE
+HOTEL
+HOUSE
+HUMAN
+HUMOR
+IDEAL
+IMAGE
+INDEX
+INNER
+INPUT
+ISSUE
+IVORY
+JOINT
+JUDGE
+JUICE
+KNEEL
+KNIFE
+KNOCK
+KNOWN
+LABEL
+LARGE
+LASER
+LATCH
+LATER
+LAUGH
+LAYER
+LEARN
+LEASE
+LEAST
+LEAVE
+LEGAL
+LEMON
+LEVEL
+LIGHT
+LIMIT
+LINKS
+LIVER
+LIVES
+LLAMA
+LOBBY
+LOCAL
+LOGIC
+LOOSE
+LOWER
+LOYAL
+LUCKY
+LUNCH
+LYING
+MAGIC
+MAJOR
+MAKER
+MANGO
+MARCH
+MARSH
+MATCH
+MAYBE
+MAYOR
+MEANT
+MEDAL
+MEDIA
+METAL
+MIGHT
+MIMIC
+MINOR
+MINUS
+MIXED
+MODEL
+MONEY
+MONTH
+MORAL
+MOTOR
+MOUNT
+MOUSE
+MOUTH
+MOVIE
+MUSIC
+NEEDS
+NERVE
+NEVER
+NEWLY
+NIGHT
+NOISE
+NORTH
+NOTED
+NOVEL
+NURSE
+OASIS
+OCCUR
+OCEAN
+OFFER
+OFTEN
+OLIVE
+ONION
+ORDER
+OTHER
+OTTER
+OUGHT
+PAINT
+PANDA
+PANEL
+PAPER
+PARTY
+PEACE
+PEACH
+PEARL
+PETAL
+PHASE
+PHONE
+PHOTO
+PIANO
+PIECE
+PILOT
+PITCH
+PIZZA
+PLACE
+PLAIN
+PLANE
+PLANT
+PLATE
+PLAZA
+POINT
+POUND
+POWER
+PRESS
+PRICE
+PRIDE
+PRIME
+PRINT
+PRIOR
+PRIZE
+PROBE
+PROOF
+PROUD
+PROVE
+PRUNE
+PULSE
+QUEEN
+QUEST
+QUICK
+QUIET
+QUITE
+RADAR
+RADIO
+RAINY
+RAISE
+RANGE
+RAPID
+RATIO
+REACH
+READY
+REALM
+REBEL
+REFER
+RELAX
+REPLY
+RIDGE
+RIGHT
+RIPEN
+RIVAL
+RIVER
+ROBIN
+ROBOT
+ROUGH
+ROUND
+ROUTE
+ROYAL
+RURAL
+SALSA
+SAUCE
+SCALE
+SCARF
+SCENE
+SCOPE
+SCORE
+SEIZE
+SENSE
+SERVE
+SEVEN
+SHAKY
+SHALL
+SHAPE
+SHARE
+SHARP
+SHEET
+SHELF
+SHELL
+SHIFT
+SHINE
+SHIRT
+SHOCK
+SHOOT
+SHORE
+SHORT
+SHOVE
+SHOWN
+SHRUB
+SIEGE
+SIGHT
+SILLY
+SINCE
+SIXTH
+SIXTY
+SIZED
+SKILL
+SKIRT
+SLATE
+SLEEP
+SLIDE
+SLOPE
+SMALL
+SMART
+SMASH
+SMILE
+SMOKE
+SNACK
+SNAKE
+SOLAR
+SOLID
+SOLVE
+SORRY
+SOUND
+SOUTH
+SPACE
+SPARE
+SPARK
+SPEAK
+SPEED
+SPEND
+SPENT
+SPICE
+SPLIT
+SPOKE
+SPOON
+SPORT
+STAFF
+STAGE
+STAIN
+STAIR
+STALE
+STAND
+STARE
+START
+STASH
+STATE
+STEAK
+STEAM
+STEEL
+STICK
+STILL
+STOCK
+STONE
+STOOD
+STOOL
+STORE
+STORM
+STORY
+STOUT
+STRAP
+STRAW
+STRIP
+STUCK
+STUDY
+STUFF
+STUMP
+STYLE
+SUGAR
+SUITE
+SUPER
+SWAMP
+SWEAR
+SWEEP
+SWEET
+SWELL
+SWIFT
+SWING
+TABLE
+TAKEN
+TASTE
+TAXES
+TEACH
+TEASE
+TEETH
+TEMPO
+THANK
+THEFT
+THEIR
+THEME
+THERE
+THESE
+THICK
+THIGH
+THING
+THINK
+THIRD
+THOSE
+THREE
+THREW
+THROW
+THUMB
+TIDAL
+TIGER
+TIGHT
+TIRED
+TITLE
+TOAST
+TODAY
+TOKEN
+TOPIC
+TORCH
+TOTAL
+TOUCH
+TOUGH
+TOWER
+TOXIC
+TRACE
+TRACK
+TRADE
+TRAIL
+TRAIN
+TREAT
+TREND
+TRIAL
+TRIED
+TRIES
+TROOP
+TROUT
+TRUCE
+TRUCK
+TRULY
+TRUNK
+TRUST
+TRUTH
+TULIP
+TUTOR
+TWICE
+TWIST
+ULTRA
+UNDER
+UNDUE
+UNION
+UNITE
+UNITY
+UNTIL
+UNZIP
+UPPER
+UPSET
+URBAN
+USAGE
+USHER
+USUAL
+VAGUE
+VALID
+VALUE
+VAULT
+VENOM
+VIDEO
+VIGOR
+VILLA
+VINYL
+VIRUS
+VISIT
+VITAL
+VIVID
+VOCAL
+VODKA
+VOICE
+VOTER
+WAGON
+WASTE
+WATCH
+WATER
+WHALE
+WHEAT
+WHEEL
+WHERE
+WHICH
+WHILE
+WHISK
+WHITE
+WHOLE
+WHOSE
+WIDOW
+WIDTH
+WINDY
+WITTY
+WOMAN
+WOMEN
+WORLD
+WORRY
+WORSE
+WORST
+WORTH
+WOULD
+WOUND
+WRIST
+WRITE
+WRONG
+WROTE
+YACHT
+YEARN
+YEAST
+YIELD
+YOUNG
+YOUTH
+ZEBRA
+";
+
+// True when list[start..end] spells a word: WORD_LEN capital letters. A range that
+// does not lie inside `list` is not a word.
+fn range_is_word(list: Slice<u8>, start: u64, end: u64) -> bool effect(pure) {
+    if start > end || end > list.len {
+        return false;
+    }
+    if end - start != WORD_LEN {
+        return false;
+    }
+    for k in start..end {
+        if list[k] < b'A' || list[k] > b'Z' {
+            return false;
+        }
+    }
+    return true;
+}
+
+// list[start..end] when that range lies inside `list`, else an empty slice.
+fn part(list: Slice<u8>, start: u64, end: u64) -> Slice<u8> effect(pure) {
+    if start > end || end > list.len {
+        return list[0..0];
+    }
+    return list[start..end];
+}
+
+// True when two texts of the same length agree letter by letter.
+fn same_text(a: Slice<u8>, b: Slice<u8>) -> bool effect(pure)
+    requires(a.len == b.len)
+{
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True when list[start..end] spells exactly `guess`.
+fn line_equals(list: Slice<u8>, start: u64, end: u64, guess: Slice<u8>) -> bool effect(pure)
+    requires(guess.len == WORD_LEN)
+{
+    let line: Slice<u8> = part(list, start, end);
+    if line.len != guess.len {
+        return false;
+    }
+    return same_text(line, guess);
+}
+
+// Number of words in `list`, a newline-separated text. The last line may lack its
+// newline; lines that are not words do not count.
+fn word_count(list: Slice<u8>) -> u64 effect(pure) {
+    let mut n: u64 = 0u64;
+    let mut start: u64 = 0u64;
+    for i in 0..list.len {
+        if list[i] == b'\n' {
+            if range_is_word(list, start, i) {
+                n = n +% 1u64;
+            }
+            start = i +% 1u64;
+        }
+    }
+    if range_is_word(list, start, list.len) {
+        n = n +% 1u64;
+    }
+    return n;
+}
+
+// The n-th word of `list`, counting from 0. An empty slice when there is none.
+fn nth_word(list: Slice<u8>, n: u64) -> Slice<u8> effect(pure) {
+    let mut seen: u64 = 0u64;
+    let mut start: u64 = 0u64;
+    for i in 0..list.len {
+        if list[i] == b'\n' {
+            if range_is_word(list, start, i) {
+                if seen == n {
+                    return part(list, start, i);
+                }
+                seen = seen +% 1u64;
+            }
+            start = i +% 1u64;
+        }
+    }
+    if range_is_word(list, start, list.len) && seen == n {
+        return part(list, start, list.len);
+    }
+    return list[0..0];
+}
+
+// True when `guess` is one of the words of `list`.
+fn is_word(list: Slice<u8>, guess: Slice<u8>) -> bool effect(pure)
+    requires(guess.len == WORD_LEN)
+{
+    let mut start: u64 = 0u64;
+    for i in 0..list.len {
+        if list[i] == b'\n' {
+            if line_equals(list, start, i, guess) {
+                return true;
+            }
+            start = i +% 1u64;
+        }
+    }
+    return line_equals(list, start, list.len, guess);
+}
+
+// How often `c` occurs in `word`.
+fn count_letter(word: Slice<u8>, c: u8) -> u64 effect(pure) {
+    let mut n: u64 = 0u64;
+    for i in 0..word.len {
+        if word[i] == c {
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+// Copies of `c` among the first `upto` letters of `guess` whose mark is `mark`.
+fn count_marked(guess: Slice<u8>, marks: Slice<u8>, c: u8, mark: u8, upto: u64) -> u64 effect(pure)
+    requires(upto <= guess.len)
+    requires(marks.len >= guess.len)
+{
+    let mut n: u64 = 0u64;
+    for i in 0..upto {
+        if guess[i] == c && marks[i] == mark {
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+// Marks one guess letter by letter. A letter is HIT in its own place. It is PRESENT
+// when the answer has a copy that no hit, and no earlier copy in the guess, has
+// taken. Otherwise it is MISS. A repeated letter is therefore marked only as many
+// times as the answer holds it.
+fn score_guess(answer: Slice<u8>, guess: Slice<u8>, marks: inout MutSlice<u8>) -> void effect(pure)
+    requires(answer.len == WORD_LEN)
+    requires(guess.len == WORD_LEN)
+    requires(marks.len >= WORD_LEN)
+{
+    for i in 0..WORD_LEN {
+        if guess[i] == answer[i] {
+            marks[i] = HIT;
+        } else {
+            marks[i] = MISS;
+        }
+    }
+    for i in 0..WORD_LEN {
+        if marks[i] != HIT {
+            let c: u8 = guess[i];
+            // A hit takes its letter wherever it sits; a present only counts to the left.
+            let taken: u64 = count_marked(guess, marks[0..guess.len], c, HIT, WORD_LEN)
+                +% count_marked(guess, marks[0..guess.len], c, PRESENT, i);
+            if taken < count_letter(answer, c) {
+                marks[i] = PRESENT;
+            }
+        }
+    }
+}
+
+fn is_win(marks: Slice<u8>) -> bool effect(pure)
+    requires(marks.len >= WORD_LEN)
+{
+    for i in 0..WORD_LEN {
+        if marks[i] != HIT {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The most that the first `rows` guesses have shown about the letter `c`:
+// HIT over PRESENT over MISS, or UNKNOWN when it has not been typed.
+// `guesses` and `marks` hold the rows one after the other, WORD_LEN letters each.
+fn letter_state(guesses: Slice<u8>, marks: Slice<u8>, rows: u64, c: u8) -> u8 effect(pure)
+    requires(rows <= TRIES)
+    requires(guesses.len >= HISTORY_LEN)
+    requires(marks.len >= guesses.len)
+{
+    let mut best: u8 = UNKNOWN;
+    for r in 0..rows {
+        for i in 0..WORD_LEN {
+            let at: u64 = r * WORD_LEN + i;
+            if guesses[at] == c && (best == UNKNOWN || marks[at] > best) {
+                best = marks[at];
+            }
+        }
+    }
+    return best;
+}
+
+// splitmix64: the reference outputs from state 0 are asserted in the tests below.
+fn splitmix64(state: inout u64) -> u64 effect(pure) {
+    state = state +% 0x9E3779B97F4A7C15u64;
+    let mut z: u64 = state;
+    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
+    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
+    return z ^ (z >> 31u64);
+}
+
+// A random position in a list of `count` words. Advances `state`.
+fn random_index(count: u64, state: inout u64) -> u64 effect(pure)
+    requires(count > 0u64)
+    ensures(result < count)
+{
+    let r: u64 = splitmix64(state);
+    return r % count;
+}
+
+// Where puzzle number `puzzle` (counting from 1) leads in a list of `count` words.
+// Numbers past the end wrap around.
+fn puzzle_index(count: u64, puzzle: u64) -> u64 effect(pure)
+    requires(count > 0u64)
+    requires(puzzle > 0u64)
+{
+    return (puzzle -% 1u64) % count;
+}
+
+// A puzzle number for a random round: somewhere in [1, count]. Advances `state`.
+fn random_puzzle(count: u64, state: inout u64) -> u64 effect(pure)
+    requires(count > 0u64)
+    ensures(result > 0u64)
+    ensures(result <= count)
+{
+    return random_index(count, state) + 1u64;
+}
+
+fn copy_row(src: Slice<u8>, dst: inout MutSlice<u8>, row: u64) -> void effect(pure)
+    requires(src.len >= WORD_LEN)
+    requires(row < TRIES)
+    requires(dst.len >= HISTORY_LEN)
+{
+    for i in 0..WORD_LEN {
+        dst[row * WORD_LEN + i] = src[i];
+    }
+}
+
+@test
+fn test_word_list_is_well_formed() -> u64 effect(pure) {
+    let count: u64 = word_count(WORDS);
+    if count < 600u64 { return 1u64; }
+    for n in 0..count {
+        let w: Slice<u8> = nth_word(WORDS, n);
+        if w.len != WORD_LEN { return 2u64; }
+        for i in 0..w.len {
+            if w[i] < b'A' || w[i] > b'Z' { return 3u64; }
+        }
+        if !is_word(WORDS, w) { return 4u64; }
+        // The list is sorted, so a word could only repeat right after itself.
+        if n > 0u64 {
+            let prev: Slice<u8> = nth_word(WORDS, n -% 1u64);
+            if prev.len != WORD_LEN { return 5u64; }
+            if same_text(w, prev) { return 6u64; }
+        }
+    }
+    return 0u64;
+}
+
+@test
+fn test_lists_are_read_line_by_line() -> u64 effect(pure) {
+    // The last line may or may not end with a newline.
+    if word_count("CRANE\nSLATE\nPLANT") != 3u64 { return 1u64; }
+    // Blank, short, long and lower-case lines are not words.
+    if word_count("CRANE\n\nabc\nSLATES\nx\nPLANT\n") != 2u64 { return 2u64; }
+    if word_count("") != 0u64 { return 3u64; }
+
+    // Lines that are not words are skipped by number.
+    let list: Slice<u8> = "xx\nCRANE\nyy\nSLATE\nzz\n";
+    let first: Slice<u8> = nth_word(list, 0u64);
+    let second: Slice<u8> = nth_word(list, 1u64);
+    if first.len != WORD_LEN || second.len != WORD_LEN { return 4u64; }
+    if first[0] != b'C' || second[0] != b'S' { return 5u64; }
+    if nth_word(list, 2u64).len != 0u64 { return 6u64; }
+
+    if !is_word(list, "CRANE") || !is_word(list, "SLATE") { return 7u64; }
+    if is_word(list, "CRANX") || is_word(list, "PLANT") { return 8u64; }
+    return 0u64;
+}
+
+@test
+fn test_guesses_are_scored_letter_by_letter() -> u64 effect(pure) {
+    arena mem(64u64) {
+        let marks: MutSlice<u8> = mem.alloc_slice::<u8>(WORD_LEN);
+
+        // Right place, elsewhere in the word, not in the word.
+        score_guess("CRANE", "ANGLE", marks);
+        if marks[0] != PRESENT || marks[1] != PRESENT || marks[2] != MISS { return 1u64; }
+        if marks[3] != MISS || marks[4] != HIT { return 2u64; }
+        if is_win(marks[0..WORD_LEN]) { return 3u64; }
+
+        // Both E's of the answer are hits, so the extra E gets nothing.
+        score_guess("ERASE", "EERIE", marks);
+        if marks[0] != HIT || marks[1] != MISS || marks[2] != PRESENT { return 4u64; }
+        if marks[3] != MISS || marks[4] != HIT { return 5u64; }
+
+        // Two E's in the guess, one in the answer: the first gets it.
+        score_guess("ALLEY", "EERIE", marks);
+        if marks[0] != PRESENT || marks[1] != MISS { return 6u64; }
+
+        // Two L's in the answer, both in the guess: one is a hit, the other present.
+        score_guess("ALLEY", "EELLS", marks);
+        if marks[0] != PRESENT || marks[1] != MISS || marks[2] != HIT { return 7u64; }
+        if marks[3] != PRESENT || marks[4] != MISS { return 8u64; }
+
+        // Nothing in common.
+        score_guess("CRANE", "GHOST", marks);
+        for i in 0..WORD_LEN {
+            if marks[i] != MISS { return 9u64; }
+        }
+
+        score_guess("CRANE", "CRANE", marks);
+        if !is_win(marks[0..WORD_LEN]) { return 10u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_letter_states_keep_the_best_mark() -> u64 effect(pure) {
+    arena mem(256u64) {
+        let guesses: MutSlice<u8> = mem.alloc_slice::<u8>(HISTORY_LEN);
+        let marks: MutSlice<u8> = mem.alloc_slice::<u8>(HISTORY_LEN);
+        let row: MutSlice<u8> = mem.alloc_slice::<u8>(WORD_LEN);
+
+        // ANGLE against CRANE: A and N present, E hit.
+        score_guess("CRANE", "ANGLE", row);
+        copy_row("ANGLE", guesses, 0u64);
+        copy_row(row[0..WORD_LEN], marks, 0u64);
+        // PLANT against CRANE: A and N hit, the rest miss.
+        score_guess("CRANE", "PLANT", row);
+        copy_row("PLANT", guesses, 1u64);
+        copy_row(row[0..WORD_LEN], marks, 1u64);
+
+        if letter_state(guesses, marks, 0u64, b'A') != UNKNOWN { return 1u64; }
+        if letter_state(guesses, marks, 1u64, b'A') != PRESENT { return 2u64; }
+        // Not in the first guess.
+        if letter_state(guesses, marks, 1u64, b'T') != UNKNOWN { return 3u64; }
+        // Present in the first row and a hit in the second: the hit wins.
+        if letter_state(guesses, marks, 2u64, b'A') != HIT { return 4u64; }
+        if letter_state(guesses, marks, 2u64, b'T') != MISS { return 5u64; }
+        if letter_state(guesses, marks, 2u64, b'E') != HIT { return 6u64; }
+        if letter_state(guesses, marks, 2u64, b'Z') != UNKNOWN { return 7u64; }
+
+        // By hand: a letter that was present in one row and a miss in another.
+        guesses[2 * WORD_LEN] = b'B';
+        marks[2 * WORD_LEN] = PRESENT;
+        guesses[3 * WORD_LEN] = b'B';
+        marks[3 * WORD_LEN] = MISS;
+        if letter_state(guesses, marks, 3u64, b'B') != PRESENT { return 8u64; }
+        if letter_state(guesses, marks, 4u64, b'B') != PRESENT { return 9u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_random_and_numbered_puzzles_stay_inside_the_list() -> u64 effect(pure) {
+    // Reference values of splitmix64 from state 0.
+    let mut s: u64 = 0u64;
+    if splitmix64(s) != 0xE220A8397B1DCDAFu64 { return 1u64; }
+    if splitmix64(s) != 0x6E789E6AA1B965F4u64 { return 2u64; }
+
+    let count: u64 = word_count(WORDS);
+    if count < 1u64 { return 3u64; }
+    let mut state: u64 = 0x1234567u64;
+    for k in 0..64u64 {
+        let idx: u64 = random_index(count, state);
+        if idx >= count { return 4u64; }
+        if nth_word(WORDS, idx).len != WORD_LEN { return 5u64; }
+        // Random rounds use numbers, and those lead back to whole words.
+        let number: u64 = random_puzzle(count, state);
+        if number < 1u64 || number > count { return 11u64; }
+        if nth_word(WORDS, puzzle_index(count, number)).len != WORD_LEN { return 12u64; }
+    }
+    // A list of one word always gives that word.
+    if random_index(1u64, state) != 0u64 { return 6u64; }
+    if random_puzzle(1u64, state) != 1u64 { return 13u64; }
+    // Puzzle numbers count from 1 and wrap around.
+    if puzzle_index(count, 1u64) != 0u64 { return 7u64; }
+    if puzzle_index(count, count) != count -% 1u64 { return 8u64; }
+    let past: u64 = count +% 3u64;
+    if past < 1u64 { return 9u64; }
+    if puzzle_index(count, past) != 2u64 { return 10u64; }
+    return 0u64;
+}

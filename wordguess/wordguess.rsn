@@ -1,0 +1,302 @@
+// Raisin (.rsn) word guessing — a Wordle-like terminal game.
+//
+// Usage:
+//   raisin build wordguess/wordguess.rsn -o /tmp/wordguess --cpu scalar
+//   scripts/play.sh /tmp/wordguess [puzzle-number] [word-list-file]
+//
+// Guess the five-letter word in six tries. A number picks the first puzzle; a
+// file replaces the built-in word list with its own, one word per line.
+
+module raisin_wordguess;
+
+import stdlib::os;
+import stdlib::str;
+import ./wordguess_core as core;
+import ../common/term as term;
+
+// An empty cell of the board. A scored letter carries core::MISS, core::PRESENT
+// or core::HIT; one that is typed but not scored yet carries core::UNKNOWN.
+const BLANK: u8 = 9u8;
+
+// What the line under the board says.
+const SAY_TYPE: u64 = 0u64;
+const SAY_SHORT: u64 = 1u64;
+const SAY_UNKNOWN: u64 = 2u64;
+const SAY_WON: u64 = 3u64;
+const SAY_LOST: u64 = 4u64;
+
+// One cell of the board: the letter on the color of its mark.
+@verify(checked)
+fn put_cell(out: inout MutSlice<u8>, pos: inout u64, c: u8, mark: u8) -> void effect(pure) {
+    if mark == BLANK {
+        term::put_bytes(out, pos, "\x1b[0m\x1b[90m .");
+        return;
+    }
+    if mark == core::HIT {
+        term::put_bytes(out, pos, "\x1b[42;30m ");
+    } else if mark == core::PRESENT {
+        term::put_bytes(out, pos, "\x1b[43;30m ");
+    } else if mark == core::MISS {
+        term::put_bytes(out, pos, "\x1b[100;97m ");
+    } else {
+        term::put_bytes(out, pos, "\x1b[47;30m ");
+    }
+    out[pos] = c;
+    pos = pos +% 1u64;
+    term::put_bytes(out, pos, " \x1b[0m");
+}
+
+// One key of the keyboard under the board, colored by what is known about the letter.
+@verify(checked)
+fn put_key(out: inout MutSlice<u8>, pos: inout u64, c: u8, state: u8) -> void effect(pure) {
+    if state == core::HIT {
+        term::put_bytes(out, pos, "\x1b[42;30m");
+    } else if state == core::PRESENT {
+        term::put_bytes(out, pos, "\x1b[43;30m");
+    } else if state == core::MISS {
+        term::put_bytes(out, pos, "\x1b[100;97m");
+    } else {
+        term::put_bytes(out, pos, "\x1b[97m");
+    }
+    out[pos] = c;
+    pos = pos +% 1u64;
+    term::put_bytes(out, pos, "\x1b[0m ");
+}
+
+// A space in `row` is a gap between the keys.
+@verify(checked)
+fn put_key_row(out: inout MutSlice<u8>, pos: inout u64, row: Slice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, rows: u64) -> void effect(pure)
+    requires(guesses.len >= core::HISTORY_LEN)
+    requires(marks.len >= guesses.len)
+    requires(rows <= core::TRIES)
+{
+    for i in 0..row.len {
+        let c: u8 = row[i];
+        if c == b' ' {
+            term::put_bytes(out, pos, "  ");
+        } else {
+            put_key(out, pos, c, core::letter_state(guesses, marks, rows, c));
+        }
+    }
+    term::put_bytes(out, pos, "\x1b[0m\n");
+}
+
+// The whole screen: the guesses so far, the row being typed, empty rows, the line
+// under the board, and a keyboard colored by what the guesses have shown. Rows
+// and letters past what fits are left out; the game keeps both in range anyway.
+@verify(checked)
+fn render(out: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, rows: u64, typed: MutSlice<u8>, typed_len: u64,
+          say: u64, answer: Slice<u8>, number: u64, count: u64) -> u64 effect(pure)
+    requires(guesses.len >= core::HISTORY_LEN)
+    requires(marks.len >= guesses.len)
+{
+    let mut shown: u64 = rows;
+    if shown > core::TRIES {
+        shown = core::TRIES;
+    }
+
+    let mut pos: u64 = 0u64;
+    term::put_bytes(out, pos, "\x1b[H  WORD GUESS   puzzle ");
+    term::put_u64(out, pos, number);
+    term::put_bytes(out, pos, " of ");
+    term::put_u64(out, pos, count);
+    term::put_bytes(out, pos, "\x1b[K\n\n");
+
+    for r in 0..core::TRIES {
+        term::put_bytes(out, pos, "   ");
+        for i in 0..core::WORD_LEN {
+            if r < shown {
+                let at: u64 = r * core::WORD_LEN + i;
+                put_cell(out, pos, guesses[at], marks[at]);
+            } else if r == shown && i < typed_len && i < typed.len {
+                put_cell(out, pos, typed[i], core::UNKNOWN);
+            } else {
+                put_cell(out, pos, b' ', BLANK);
+            }
+        }
+        term::put_bytes(out, pos, "\x1b[0m\x1b[K\n");
+    }
+
+    term::put_bytes(out, pos, "\n  ");
+    if say == SAY_WON {
+        term::put_bytes(out, pos, "GOT IT IN ");
+        term::put_u64(out, pos, rows);
+        term::put_bytes(out, pos, "   N or ENTER: NEXT WORD   ESC: QUIT");
+    } else if say == SAY_LOST {
+        term::put_bytes(out, pos, "IT WAS ");
+        term::put_bytes(out, pos, answer);
+        term::put_bytes(out, pos, "   N or ENTER: NEXT WORD   ESC: QUIT");
+    } else if say == SAY_SHORT {
+        term::put_bytes(out, pos, "TYPE ALL FIVE LETTERS FIRST");
+    } else if say == SAY_UNKNOWN {
+        term::put_bytes(out, pos, "NOT IN THE WORD LIST");
+    } else {
+        term::put_bytes(out, pos, "A-Z TYPE   ENTER GUESS   BACKSPACE DELETE   ESC QUIT");
+    }
+    term::put_bytes(out, pos, "\x1b[K\n\n  ");
+
+    put_key_row(out, pos, "QWERTYUIOP", guesses, marks, shown);
+    put_key_row(out, pos, " ASDFGHJKL ", guesses, marks, shown);
+    put_key_row(out, pos, "  ZXCVBNM  ", guesses, marks, shown);
+    return pos;
+}
+
+@verify(checked)
+fn draw(frame: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, rows: u64, typed: MutSlice<u8>, typed_len: u64,
+        say: u64, answer: Slice<u8>, number: u64, count: u64) -> void effect(io)
+    requires(guesses.len >= core::HISTORY_LEN)
+    requires(marks.len >= guesses.len)
+{
+    let flen: u64 = render(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count);
+    let _w: i64 = os::stdout_write(frame[0..flen]);
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(131072u64) {
+        let text: MutSlice<u8> = mem.alloc_slice::<u8>(65536u64);
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(4096u64);
+        let guesses: MutSlice<u8> = mem.alloc_slice::<u8>(core::HISTORY_LEN);
+        let marks: MutSlice<u8> = mem.alloc_slice::<u8>(core::HISTORY_LEN);
+        let row: MutSlice<u8> = mem.alloc_slice::<u8>(core::WORD_LEN);
+        let typed: MutSlice<u8> = mem.alloc_slice::<u8>(core::WORD_LEN);
+        let frame: MutSlice<u8> = mem.alloc_slice::<u8>(4096u64);
+        let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+
+        // The word list: the built-in one, or a file with one word per line.
+        let mut list: Slice<u8> = core::WORDS;
+        let mut has_list: bool = false;
+        // The puzzle to start with; 0 is a random one.
+        let mut first: u64 = 0u64;
+        let args: u64 = os::arg_count();
+        let mut slot: u64 = 1u64;
+        while slot < args {
+            let n: i64 = os::arg_copy(slot, abuf);
+            slot = slot +% 1u64;
+            if n <= 0i64 {
+                continue;
+            }
+            if n >= (abuf.len as i64) {
+                let _e: i64 = os::stderr_write("wordguess: argument too long\n");
+                return 2u64;
+            }
+            let arg: Slice<u8> = abuf[0..(n as u64)];
+            let v: i64 = str::str_parse_u64(arg);
+            if v > 0i64 {
+                // A number is the puzzle to start with; the first one counts.
+                if first == 0u64 {
+                    first = v as u64;
+                }
+            } else if !has_list {
+                has_list = true;
+                let got: i64 = os::read_file(arg, text);
+                if got < 0i64 {
+                    let _e: i64 = os::stderr_write("wordguess: cannot read the word list file\n");
+                    return 2u64;
+                }
+                if got >= (text.len as i64) {
+                    let _e: i64 = os::stderr_write("wordguess: the word list file is too long\n");
+                    return 2u64;
+                }
+                list = text[0..(got as u64)];
+            }
+        }
+
+        let count: u64 = core::word_count(list);
+        if count < 1u64 {
+            let _e: i64 = os::stderr_write("wordguess: the word list has no five-letter words\n");
+            return 2u64;
+        }
+
+        if term::raw_mode(true) != 0i64 {
+            let _e: i64 = os::stderr_write("wordguess: needs a terminal on stdin, e.g. scripts/play.sh /tmp/wordguess\n");
+            return 2u64;
+        }
+        let mut seed: u64 = term::random_seed(rnd);
+        let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+        let mut quit: bool = false;
+
+        // The round asked for by number comes first; after that the words are random.
+        let mut pending: u64 = first;
+        while !quit {
+            let mut number: u64 = pending;
+            pending = 0u64;
+            if number < 1u64 {
+                number = core::random_puzzle(count, seed);
+            }
+            let answer: Slice<u8> = core::nth_word(list, core::puzzle_index(count, number));
+            if answer.len != core::WORD_LEN {
+                // Cannot happen: word_count and nth_word agree on what a word is.
+                let _e: i64 = os::stderr_write("wordguess: no word for this puzzle\n");
+                break;
+            }
+            disjoint_check(answer, frame);
+
+            let mut rows: u64 = 0u64;
+            let mut typed_len: u64 = 0u64;
+            let mut say: u64 = SAY_TYPE;
+            let mut over: bool = false;
+            while !over && !quit {
+                draw(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count);
+                let key: u64 = term::wait_char(kbuf);
+                if key == term::KEY_QUIT {
+                    quit = true;
+                } else if key == term::KEY_BACKSPACE {
+                    if typed_len > 0u64 {
+                        typed_len = typed_len -% 1u64;
+                    }
+                } else if key == term::KEY_CONFIRM {
+                    if typed_len != core::WORD_LEN {
+                        say = SAY_SHORT;
+                    } else {
+                        // Only the first six guesses count, so the row is always free.
+                        let guess: Slice<u8> = typed[0..typed_len];
+                        if !core::is_word(list, guess) {
+                            say = SAY_UNKNOWN;
+                        } else if rows < core::TRIES {
+                            disjoint_check(answer, row);
+                            core::score_guess(answer, guess, row);
+                            core::copy_row(guess, guesses, rows);
+                            core::copy_row(row[0..core::WORD_LEN], marks, rows);
+                            rows = rows +% 1u64;
+                            typed_len = 0u64;
+                            say = SAY_TYPE;
+                            if core::is_win(row[0..core::WORD_LEN]) {
+                                say = SAY_WON;
+                                over = true;
+                            } else if rows >= core::TRIES {
+                                say = SAY_LOST;
+                                over = true;
+                            }
+                        }
+                    }
+                } else if key >= 32u64 && key < 127u64 && typed_len < core::WORD_LEN {
+                    // Letters go onto the board as capitals.
+                    let c: u8 = (key as u8) | 32u8;
+                    if c >= b'a' && c <= b'z' {
+                        typed[typed_len] = c -% 32u8;
+                        typed_len = typed_len +% 1u64;
+                        say = SAY_TYPE;
+                    }
+                }
+            }
+
+            // Leave the finished board on screen until the next word is asked for.
+            let mut waiting: bool = true;
+            while waiting && !quit {
+                draw(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count);
+                let key2: u64 = term::wait_char(kbuf);
+                if key2 == term::KEY_QUIT {
+                    quit = true;
+                } else if key2 == term::KEY_CONFIRM || key2 == (b'n' as u64) || key2 == (b'N' as u64) {
+                    waiting = false;
+                }
+            }
+        }
+
+        let _raw_off: i64 = term::raw_mode(false);
+        let _show: i64 = os::stdout_write("\x1b[?25h\n");
+    }
+    return 0u64;
+}

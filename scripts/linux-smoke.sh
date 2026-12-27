@@ -13,7 +13,7 @@ raisin=${RAISIN:-$root/raisin/targets/x86_backend/raisin_x86/target/release/rais
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-for game in tetris snake g2048 minesweeper sokoban; do
+for game in tetris snake g2048 minesweeper sokoban wordguess; do
     "$raisin" build "$root/$game/$game.rsn" -o "$out/$game" --cpu scalar
 done
 
@@ -56,6 +56,10 @@ printf '' | ./g2048 > /dev/null 2>&1; check "2048 refuses without a terminal" 2 
 printf '' | ./minesweeper > /dev/null 2>&1; check "minesweeper refuses without a terminal" 2 $?
 ./minesweeper 4 4 20 > /dev/null 2>&1 < /dev/null; check "minesweeper rejects more mines than cells - 9" 2 $?
 printf '' | ./sokoban > /dev/null 2>&1; check "sokoban refuses without a terminal" 2 $?
+printf '' | ./wordguess > /dev/null 2>&1; check "wordguess refuses without a terminal" 2 $?
+./wordguess /no-such-list > /dev/null 2>&1 < /dev/null; check "wordguess rejects an unreadable word list - 2" 2 $?
+printf 'hello\nworld\n' > /tmp/badwords
+./wordguess 1 /tmp/badwords > /dev/null 2>&1 < /dev/null; check "wordguess rejects a list without five-letter words - 2" 2 $?
 
 # With a terminal: keys move, pause and quit the games, which restore it on exit.
 play t '( sleep 1; printf "\033[D\033[C\033[A\033[B"; sleep 1; printf "p"; sleep 1; printf "p"; sleep 1; printf "q"; sleep 1 )' tetris
@@ -74,9 +78,7 @@ play g '( sleep 0.5; printf "aswd"; sleep 0.5; printf "r"; sleep 0.5; printf "\0
 check "2048 slide, restart, quit" 0 $?
 
 # Minesweeper, 4x4. The 3x3 block around the first click stays free of mines.
-# With 7 mines that block is every safe cell: one click wins. With 5 mines the
-# seven cells around it hold 5 mines and 2 safe cells: revealing all of them in
-# one burst has to end in a loss, which only happens if every key of the burst counts.
+# With 7 mines that block is every safe cell: one click wins.
 printf 12345 > /tmp/best
 play mw '( sleep 0.5; printf " "; sleep 0.5; printf "q"; sleep 0.5 )' minesweeper 4 4 7 /tmp/best
 check "minesweeper forced win, quit" 0 $?
@@ -101,7 +103,7 @@ fi
 play mw3 '( sleep 0.5; printf " "; sleep 0.5; printf "q"; sleep 0.5 )' minesweeper 4 4 7
 check "minesweeper win without a best time file, quit" 0 $?
 
-play ml '( sleep 0.5; printf " \033[A\033[A \033[D \033[D \033[B \033[B \033[Bf"; sleep 1; printf "rq"; sleep 0.5 )' minesweeper 4 4 5
+play ml '( sleep 0.5; printf "\033[B\033[Df\033[A\033[A\033[C\033[Cf\033[D\033[B \033[D\033[D \033[A\033[A \033[B \033[A\033[C \033[C \033[C \033[A\033[D\033[D\033[D\033[B\033[B\033[B "; sleep 1; printf "rq"; sleep 0.5 )' minesweeper 4 4 5
 check "minesweeper forced loss, flag, restart, quit" 0 $?
 seen ml BOOM "minesweeper hit a mine (all keys of the burst were processed)"
 
@@ -144,6 +146,53 @@ expect "sokoban last frame is level 3, restarted" "level 3/8  moves 0  pushes 0 
 play sok3 '( sleep 0.5; printf "sq"; sleep 0.5 )' sokoban
 check "sokoban solves a level without a progress file, quit" 0 $?
 seen sok3 SOLVED "sokoban reached a solved screen without a progress file"
+
+has() { # label fixed-string description
+    if tr -d '\r' < "/tmp/$1.out" | grep -aqF "$2"; then
+        echo "ok   $3"
+    else
+        echo "FAIL $3"
+        fail=1
+    fi
+}
+
+# Word guessing with a four-word list: puzzle 1 is CRANE, puzzle 2 is SLATE.
+# Lower-case letters count as capitals.
+printf 'CRANE\nSLATE\nCARTE\nPLANT\n' > /tmp/words
+play wg '( sleep 0.5; printf "carte\r"; sleep 0.5; printf "cranx\r"; sleep 0.5; printf "\177e\r"; sleep 0.5; printf "nq"; sleep 0.5; printf "\033"; sleep 0.5 )' wordguess 1 /tmp/words
+check "wordguess guess, non-word, backspace, win, next word, quit" 0 $?
+# CARTE against CRANE: C and E are in place, A and R are elsewhere in the word,
+# T is a miss.
+has wg "$(printf '\033[42;30m C')" "wordguess painted the C of CARTE as a hit"
+has wg "$(printf '\033[43;30m A')" "wordguess painted the A of CARTE as present"
+has wg "$(printf '\033[100;97m T')" "wordguess painted the T of CARTE as a miss"
+# The same on the keyboard.
+has wg "$(printf '\033[43;30mA\033[0m')" "wordguess colored the A key after the first guess"
+has wg "$(printf '\033[100;97mT\033[0m')" "wordguess colored the T key after the first guess"
+seen wg "NOT IN THE WORD LIST" "wordguess refused CRANX"
+has wg "$(printf '\033[47;30m X')" "wordguess showed the typed letters before they were scored"
+# CRANX, backspace, E: winning with CRANE in two guesses needs the backspace.
+seen wg "GOT IT IN 2" "wordguess was won in two guesses"
+# After the win, N starts the next word, where Q is a letter again.
+has wg "$(printf '\033[47;30m Q')" "wordguess started the next word on n"
+
+# A short guess is refused and stays on the board; two backspaces clear it. Then six
+# guesses that miss: the answer is shown, and Enter starts the next word.
+play wg2 '( sleep 0.5; printf "ab\r"; sleep 0.5; printf "\177\177"; sleep 0.3; printf "crane\rcarte\rplant\rcrane\rcarte\rplant\r"; sleep 0.8; printf "\rq"; sleep 0.5; printf "\033"; sleep 0.5 )' wordguess 2 /tmp/words
+check "wordguess short guess, backspaces, six misses, next word, quit" 0 $?
+seen wg2 "TYPE ALL FIVE LETTERS FIRST" "wordguess refused a two-letter guess"
+has wg2 "$(printf '\033[47;30m B')" "wordguess kept the two typed letters after refusing them"
+seen wg2 "IT WAS SLATE" "wordguess showed the answer after six misses"
+has wg2 "$(printf '\033[47;30m Q')" "wordguess started the next word on Enter"
+
+# The built-in list starts with ABOUT, and a round without a number picks at random.
+play wg3 '( sleep 0.5; printf "about\r"; sleep 0.5; printf "\033"; sleep 0.5 )' wordguess 1
+check "wordguess built-in list, first puzzle, quit" 0 $?
+seen wg3 "GOT IT IN 1" "wordguess built-in puzzle 1 is ABOUT"
+
+play wg4 '( sleep 0.5; printf "\033"; sleep 0.5 )' wordguess /tmp/words
+check "wordguess random word from a file list, quit" 0 $?
+expect "wordguess numbered the random word" 1 "$(tr -d '\r' < /tmp/wg4.out | grep -ac 'puzzle [1-4] of 4')"
 
 exit $fail
 CONTAINER

@@ -273,11 +273,7 @@ impl Board {
                         continue;
                     }
                     let j: u64 = self.neighbor(cx, cy, k);
-                    // Nested ifs: && and || evaluate both sides (weiyangzen/raisin#14).
-                    if j == self.cells() {
-                        continue;
-                    }
-                    if self.open[j] == OPEN || self.flags[j] == FLAG {
+                    if j == self.cells() || self.open[j] == OPEN || self.flags[j] == FLAG {
                         continue;
                     }
                     self.open[j] = OPEN;

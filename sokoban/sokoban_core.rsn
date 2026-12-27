@@ -528,8 +528,7 @@ fn test_undo_takes_back_both_walking_and_pushing() -> u64 effect(pure) {
             let mid_y: u64 = lvl.player_y();
             let mid_boxes: u64 = lvl.box_fingerprint();
             let mid_pushes: u64 = lvl.push_count();
-            // A literal upper bound: the prover cannot show `full[6..]` is in range (raisin#20).
-            if !lvl.replay(log, hist, full[6..12u64]) { return 4u64; }
+            if !lvl.replay(log, hist, full[6..]) { return 4u64; }
             if !lvl.solved() { return 5u64; }
             if hist.len != answer_moves(3u64) { return 5u64; }
 

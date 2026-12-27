@@ -18,6 +18,7 @@ const KEY_FLAG: u64 = 11u64;
 const KEY_UNDO: u64 = 12u64;
 const KEY_NEXT: u64 = 13u64;
 const KEY_PREV: u64 = 14u64;
+const KEY_BACKSPACE: u64 = 15u64;
 
 // How long to wait for the rest of an escape sequence after a lone ESC byte.
 const ESC_WAIT_MS: u64 = 25u64;
@@ -134,37 +135,48 @@ fn decode_key(buf: MutSlice<u8>, n: u64) -> u64 effect(pure) {
     return KEY_NONE;
 }
 
-// Wait up to `timeout_ms` for one key. Returns KEY_NONE if nothing arrived.
-// Needs raw mode, otherwise the read waits for a whole line.
+// Wait up to `timeout_ms` for one key press and leave its bytes in `kbuf`: one byte
+// for a plain key, Esc included, and three for an escape sequence (ESC [ X or
+// ESC O X, the arrows), which arrives within ESC_WAIT_MS of its ESC. Returns the
+// byte count, or 0 when nothing arrived. Needs raw mode, otherwise the read waits
+// for a whole line.
 //
 // Bytes are fetched one at a time so that a burst of keys is decoded key by key
-// instead of only the first byte of the burst being used. An escape sequence
-// (ESC [ X or ESC O X, arrows) arrives within ESC_WAIT_MS of its ESC; a lone ESC
-// is the Esc key.
+// instead of only the first byte of the burst being used.
 @verify(checked)
-fn read_key(kbuf: inout MutSlice<u8>, timeout_ms: u64) -> u64 effect(io)
+fn read_press(kbuf: inout MutSlice<u8>, timeout_ms: u64) -> u64 effect(io)
     requires(kbuf.len >= 3)
 {
     let n: i64 = os::stdin_read_timeout(timeout_ms, kbuf[0..1]);
     if n <= 0i64 {
-        return KEY_NONE;
+        return 0u64;
     }
     if kbuf[0] != 27u8 {
-        return decode_key(kbuf, 1u64);
+        return 1u64;
     }
     let m: i64 = os::stdin_read_timeout(ESC_WAIT_MS, kbuf[1..2]);
     if m <= 0i64 {
-        return KEY_QUIT;
+        return 1u64;
     }
     if kbuf[1] != b'[' && kbuf[1] != b'O' {
         // Some other key right after Esc: go with that key.
-        return decode_key(kbuf[1..kbuf.len], 1u64);
+        kbuf[0] = kbuf[1];
+        return 1u64;
     }
     let f: i64 = os::stdin_read_timeout(ESC_WAIT_MS, kbuf[2..3]);
     if f <= 0i64 {
-        return KEY_NONE;
+        return 0u64;
     }
-    return decode_key(kbuf, 3u64);
+    return 3u64;
+}
+
+// Wait up to `timeout_ms` for one game key. Returns KEY_NONE if nothing arrived.
+@verify(checked)
+fn read_key(kbuf: inout MutSlice<u8>, timeout_ms: u64) -> u64 effect(io)
+    requires(kbuf.len >= 3)
+{
+    let n: u64 = read_press(kbuf, timeout_ms);
+    return decode_key(kbuf, n);
 }
 
 // Block until a key is pressed.
@@ -175,6 +187,47 @@ fn wait_key(kbuf: inout MutSlice<u8>) -> u64 effect(io)
     let mut key: u64 = KEY_NONE;
     while key == KEY_NONE {
         key = read_key(kbuf, 1000u64);
+    }
+    return key;
+}
+
+// Classify the key press that `read_press` left in `kbuf`, for a game that reads
+// text: a printable character comes back as its byte (32..126), Enter, Backspace,
+// Esc and the arrows as KEY_* codes, anything else as KEY_NONE.
+@verify(checked)
+fn decode_char(kbuf: MutSlice<u8>, n: u64) -> u64 effect(pure) {
+    if n == 0u64 {
+        return KEY_NONE;
+    }
+    let c: u8 = kbuf[0];
+    if n >= 3u64 && c == 27u8 {
+        // An escape sequence is not text: keep the arrows, drop the rest.
+        return decode_key(kbuf, n);
+    }
+    if c == 27u8 {
+        return KEY_QUIT;
+    }
+    if c == b'\n' || c == b'\r' {
+        return KEY_CONFIRM;
+    }
+    // Backspace is DEL on most terminals and Ctrl-H on some.
+    if c == 127u8 || c == 8u8 {
+        return KEY_BACKSPACE;
+    }
+    if c >= 32u8 && c < 127u8 {
+        return c as u64;
+    }
+    return KEY_NONE;
+}
+
+// Block until a key press that `decode_char` reports.
+@verify(checked)
+fn wait_char(kbuf: inout MutSlice<u8>) -> u64 effect(io)
+    requires(kbuf.len >= 3)
+{
+    let mut key: u64 = KEY_NONE;
+    while key == KEY_NONE {
+        key = decode_char(kbuf, read_press(kbuf, 1000u64));
     }
     return key;
 }
@@ -206,6 +259,40 @@ fn test_decode_arrows_and_letters() -> u64 effect(pure) {
         if decode_key(buf, 1u64) != KEY_UNDO { return 10u64; }
         buf[0] = b'N';
         if decode_key(buf, 1u64) != KEY_NEXT { return 11u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_decode_char_reports_text_and_control_keys() -> u64 effect(pure) {
+    arena mem(64u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        buf[0] = b'a';
+        if decode_char(buf, 1u64) != (b'a' as u64) { return 1u64; }
+        buf[0] = b'Z';
+        if decode_char(buf, 1u64) != (b'Z' as u64) { return 2u64; }
+        buf[0] = b' ';
+        if decode_char(buf, 1u64) != (b' ' as u64) { return 3u64; }
+        buf[0] = b'\r';
+        if decode_char(buf, 1u64) != KEY_CONFIRM { return 4u64; }
+        buf[0] = b'\n';
+        if decode_char(buf, 1u64) != KEY_CONFIRM { return 5u64; }
+        buf[0] = 127u8;
+        if decode_char(buf, 1u64) != KEY_BACKSPACE { return 6u64; }
+        buf[0] = 8u8;
+        if decode_char(buf, 1u64) != KEY_BACKSPACE { return 7u64; }
+        buf[0] = 27u8;
+        if decode_char(buf, 1u64) != KEY_QUIT { return 8u64; }
+        // An arrow is still an arrow; other escape sequences are nothing.
+        buf[1] = b'[';
+        buf[2] = b'C';
+        if decode_char(buf, 3u64) != KEY_RIGHT { return 9u64; }
+        buf[2] = b'3';
+        if decode_char(buf, 3u64) != KEY_NONE { return 10u64; }
+        // Other control characters are nothing, and so is no key at all.
+        buf[0] = 1u8;
+        if decode_char(buf, 1u64) != KEY_NONE { return 11u64; }
+        if decode_char(buf, 0u64) != KEY_NONE { return 12u64; }
     }
     return 0u64;
 }

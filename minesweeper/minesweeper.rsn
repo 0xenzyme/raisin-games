@@ -34,8 +34,12 @@ enum Action {
     Nothing,
 }
 
-@verify(checked)
-fn clamp(v: u64, lo: u64, hi: u64) -> u64 effect(pure) {
+// Keeps a value inside [lo, hi]. The callers rely on the result range.
+fn clamp(v: u64, lo: u64, hi: u64) -> u64 effect(pure)
+    requires(lo <= hi)
+    ensures(result >= lo)
+    ensures(result <= hi)
+{
     if v < lo {
         return lo;
     }
@@ -219,13 +223,35 @@ fn test_action_for_keys() -> u64 effect(pure) {
         }
         _ => { return 4u64; }
     }
-    if action_for(term::KEY_DROP) != Action::Reveal { return 5u64; }
-    if action_for(term::KEY_CONFIRM) != Action::Reveal { return 6u64; }
-    if action_for(term::KEY_FLAG) != Action::Flag { return 7u64; }
-    if action_for(term::KEY_RESTART) != Action::Restart { return 8u64; }
-    if action_for(term::KEY_QUIT) != Action::Quit { return 9u64; }
-    if action_for(term::KEY_NONE) != Action::Nothing { return 10u64; }
-    if action_for(term::KEY_PAUSE) != Action::Nothing { return 11u64; }
+    // `Action` carries a payload, so it has no `==` (raisin#28): match the variant instead.
+    match action_for(term::KEY_DROP) {
+        Action::Reveal => {}
+        _ => { return 5u64; }
+    }
+    match action_for(term::KEY_CONFIRM) {
+        Action::Reveal => {}
+        _ => { return 6u64; }
+    }
+    match action_for(term::KEY_FLAG) {
+        Action::Flag => {}
+        _ => { return 7u64; }
+    }
+    match action_for(term::KEY_RESTART) {
+        Action::Restart => {}
+        _ => { return 8u64; }
+    }
+    match action_for(term::KEY_QUIT) {
+        Action::Quit => {}
+        _ => { return 9u64; }
+    }
+    match action_for(term::KEY_NONE) {
+        Action::Nothing => {}
+        _ => { return 10u64; }
+    }
+    match action_for(term::KEY_PAUSE) {
+        Action::Nothing => {}
+        _ => { return 11u64; }
+    }
     return 0u64;
 }
 
@@ -249,12 +275,6 @@ fn main() -> u64 effect(io) {
         let cols: u64 = clamp(arg_u64(1u64, abuf).unwrap_or(16u64), MIN_SIDE, MAX_COLS);
         let rows: u64 = clamp(arg_u64(2u64, abuf).unwrap_or(12u64), MIN_SIDE, MAX_ROWS);
         let cells: u64 = cols *% rows;
-        // Checked on the product, not on cols and rows: the prover cannot see clamp's
-        // result range (raisin#16) and does not infer "positive times positive" either
-        // (raisin#12). The queue below needs a positive capacity.
-        if cells < MIN_SIDE *% MIN_SIDE {
-            return 2u64;
-        }
         // The 3x3 block around the first click stays free, so it needs fewer than cells - 9.
         let wanted: u64 = arg_u64(3u64, abuf).unwrap_or(cells / 5u64);
         if wanted == 0u64 || wanted > cells -% 9u64 {
@@ -275,10 +295,10 @@ fn main() -> u64 effect(io) {
         if os::arg_count() >= 5u64 {
             path_len = os::arg_copy(4u64, fbuf);
         }
-        // The condition is spelled out at both uses on purpose: a bool that is
-        // computed once and tested twice loses its value at O2 (raisin#19).
+        // The best-time file is only read and written when a path was given.
+        let has_file: bool = path_len > 0i64;
         let mut best_ms: u64 = 0u64;
-        if path_len > 0i64 {
+        if has_file {
             let loaded: Result<u64, u64> = load_best(fbuf[0..(path_len as u64)], iobuf);
             if loaded.is_ok() {
                 best_ms = loaded.unwrap_or(0u64);
@@ -368,7 +388,7 @@ fn main() -> u64 effect(io) {
             if won {
                 if best_ms == 0u64 || final_ms < best_ms {
                     best_ms = final_ms;
-                    if path_len > 0i64 {
+                    if has_file {
                         let _saved: i64 = save_best(fbuf[0..(path_len as u64)], final_ms, iobuf);
                     }
                 }

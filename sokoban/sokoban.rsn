@@ -189,9 +189,9 @@ fn main() -> u64 effect(io) {
             if os::arg_count() >= 2u64 {
                 path_len = os::arg_copy(1u64, fbuf);
             }
-            // The condition is spelled out at both uses on purpose: a bool that is
-            // computed once and tested twice loses its value at O2 (raisin#19).
-            if path_len > 0i64 {
+            // The progress file is only read and written when a path was given.
+            let has_file: bool = path_len > 0i64;
+            if has_file {
                 load_progress(fbuf[0..(path_len as u64)], file, best, count);
             }
 
@@ -250,7 +250,7 @@ fn main() -> u64 effect(io) {
                         if lvl.solved() {
                             if best[current] == 0u64 || lvl.move_count() < best[current] {
                                 best[current] = lvl.move_count();
-                                if path_len > 0i64 {
+                                if has_file {
                                     let _saved: i64 = save_progress(fbuf[0..(path_len as u64)], file, best, count);
                                 }
                             }
