@@ -16,8 +16,10 @@ module raisin_breakout;
 import stdlib::os;
 import stdlib::str;
 import stdlib::option;
+import stdlib::random;
 import ./breakout_core as core;
 import ../common/term as term;
+import ../common/rng as dice;
 
 // Where a round stands.
 const PLAY: u64 = 0u64;
@@ -523,10 +525,10 @@ fn main() -> u64 effect(io) {
             let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
         }
 
-        // A sim is the same every time, so its launches come from a fixed seed.
-        let mut seed: u64 = 42u64;
+        // A sim is the same every time, so its generator is seeded fixed.
+        let mut gen: random::Pcg64 = dice::seeded(42u64);
         if !sim {
-            seed = term::random_seed(rnd);
+            gen = dice::seeded(term::random_seed(rnd));
         }
         let mut quit: bool = false;
         let mut again: bool = false;
@@ -581,14 +583,14 @@ fn main() -> u64 effect(io) {
                         core::move_paddle(paddle, core::PADDLE_STEP);
                     } else if key == term::KEY_DROP || key == term::KEY_CONFIRM {
                         if ball.stuck {
-                            core::launch(ball, core::level_speed(lv), 4u64 + core::random_below(5u64, seed));
+                            core::launch(ball, core::level_speed(lv), 4u64 + dice::below(gen, 5u64));
                         }
                     }
                 }
                 if state == PLAY {
                     if demo || sim {
                         if ball.stuck {
-                            core::launch(ball, core::level_speed(lv), 4u64 + core::random_below(5u64, seed));
+                            core::launch(ball, core::level_speed(lv), 4u64 + dice::below(gen, 5u64));
                         }
                     }
                     let speed: f32 = core::level_speed(lv);
@@ -598,10 +600,10 @@ fn main() -> u64 effect(io) {
                             lost = lost +% 1u64;
                         }
                         if fx.broke > 0u64 {
-                            core::spawn_burst(fx.x, fx.y, core::BURST, ppx, ppy, pvx, pvy, plife, seed);
+                            core::spawn_burst(fx.x, fx.y, core::BURST, ppx, ppy, pvx, pvy, plife, gen);
                             core::spawn_popup(popups, fx.x, fx.y, fx.value);
                         } else if fx.hit > 0u64 {
-                            core::spawn_burst(fx.x, fx.y, TAP, ppx, ppy, pvx, pvy, plife, seed);
+                            core::spawn_burst(fx.x, fx.y, TAP, ppx, ppy, pvx, pvy, plife, gen);
                         }
                     }
                     core::move_particles(ppx, ppy, pvx, pvy, plife, core::DT * (core::SUBSTEPS as f32));

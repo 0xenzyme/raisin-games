@@ -3,16 +3,40 @@
 // Usage:
 //   raisin build wordguess/wordguess.rsn -o /tmp/wordguess --cpu scalar
 //   scripts/play.sh /tmp/wordguess [puzzle-number] [word-list-file]
+//   scripts/play.sh /tmp/wordguess daily [YYYY-MM-DD] [statistics-file] [word-list-file]
+//   /tmp/wordguess daily check <code>
+//   scripts/play.sh /tmp/wordguess fetch <ip> <port> <host> <path> <sha256-pin> [daily [date] [statistics-file]] [number]
+//   /tmp/wordguess fetch <ip> <port> <host> <path> <sha256-pin> list
 //
 // Guess the five-letter word in six tries. A number picks the first puzzle; a
 // file replaces the built-in word list with its own, one word per line.
+//
+// `fetch` takes the word list from `https://host/path` instead, over TLS 1.3
+// (see common/https.rsn): `ip` is the server's IPv4 address and `port` its
+// port, and the server's certificate has to hash to the pin, the SHA-256 of
+// the certificate's DER as 64 hex digits, or nothing is taken from it. With
+// `list` the file is printed and the game leaves; otherwise it is played, and
+// `daily` after the pin plays the day's challenge from it.
+//
+// `daily` is one word a day, the same for everybody that day, chosen from the date;
+// at the end the game shows a result code, and `daily check <code>` says whether
+// a code holds (exit 0) or not (exit 1).
+//
+// With a statistics file, today's challenge is played once: the file keeps the
+// statistics of the daily challenges (played, won, streaks, the distribution of
+// tries) and the date of the last one, and when that is today the game says so,
+// shows the code and the statistics, and leaves. A date given, the challenge of
+// that day is played whatever the file says, and nothing is recorded.
 
 module raisin_wordguess;
 
 import stdlib::os;
 import stdlib::str;
+import stdlib::random;
 import ./wordguess_core as core;
+import ../common/rng as dice;
 import ../common/term as term;
+import ../common/https as https;
 
 // An empty cell of the board. A scored letter carries core::MISS, core::PRESENT
 // or core::HIT; one that is typed but not scored yet carries core::UNKNOWN.
@@ -81,14 +105,68 @@ fn put_key_row(out: inout MutSlice<u8>, pos: inout u64, row: Slice<u8>, guesses:
     term::put_bytes(out, pos, "\x1b[0m\n");
 }
 
+// The statistics of the daily challenges, a line of totals and the distribution
+// of tries as bars, the longest bar ten columns. With `clear`, each line ends
+// where the screen is cleared to.
+@verify(checked)
+fn put_statistics(out: inout MutSlice<u8>, pos: inout u64, stats: Slice<u64>, clear: bool) -> void effect(pure) {
+    if stats.len < core::STATS_LEN {
+        return;
+    }
+    let mut widest: u64 = 1u64;
+    for i in 4u64..core::STATS_LEN {
+        if stats[i] > widest {
+            widest = stats[i];
+        }
+    }
+    term::put_bytes(out, pos, "  STATISTICS   played ");
+    term::put_u64(out, pos, stats[0]);
+    term::put_bytes(out, pos, "   won ");
+    term::put_u64(out, pos, stats[1]);
+    term::put_bytes(out, pos, "   streak ");
+    term::put_u64(out, pos, stats[2]);
+    term::put_bytes(out, pos, "   best ");
+    term::put_u64(out, pos, stats[3]);
+    if clear {
+        term::put_bytes(out, pos, "\x1b[K");
+    }
+    term::put_bytes(out, pos, "\n");
+    for i in 4u64..core::STATS_LEN {
+        term::put_bytes(out, pos, "   ");
+        term::put_u64(out, pos, i - 3u64);
+        term::put_bytes(out, pos, " | ");
+        let mut bar: u64 = stats[i] *% 10u64 / widest;
+        if stats[i] > 0u64 && bar == 0u64 {
+            bar = 1u64;
+        }
+        if bar > 10u64 {
+            bar = 10u64;
+        }
+        let mut k: u64 = 0u64;
+        while k < bar {
+            term::put_bytes(out, pos, "#");
+            k = k +% 1u64;
+        }
+        term::put_bytes(out, pos, " ");
+        term::put_u64(out, pos, stats[i]);
+        if clear {
+            term::put_bytes(out, pos, "\x1b[K");
+        }
+        term::put_bytes(out, pos, "\n");
+    }
+}
+
 // The whole screen: the guesses so far, the row being typed, empty rows, the line
-// under the board, and a keyboard colored by what the guesses have shown. Rows
-// and letters past what fits are left out; the game keeps both in range anyway.
+// under the board, a keyboard colored by what the guesses have shown, and in the
+// daily challenge the result code once the game is over, then the statistics
+// when there are any (`stats` is empty otherwise). Rows and letters past what
+// fits are left out; the game keeps both in range anyway.
 @verify(checked)
 fn render(out: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, rows: u64, typed: MutSlice<u8>, typed_len: u64,
-          say: u64, answer: Slice<u8>, number: u64, count: u64) -> u64 effect(pure)
+          say: u64, answer: Slice<u8>, number: u64, count: u64, daily: bool, date_text: Slice<u8>, code: MutSlice<u8>, code_len: u64, stats: Slice<u64>) -> u64 effect(pure)
     requires(guesses.len >= core::HISTORY_LEN)
     requires(marks.len >= guesses.len)
+    requires(code.len >= code_len)
 {
     let mut shown: u64 = rows;
     if shown > core::TRIES {
@@ -96,10 +174,16 @@ fn render(out: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, r
     }
 
     let mut pos: u64 = 0u64;
-    term::put_bytes(out, pos, "\x1b[H  WORD GUESS   puzzle ");
-    term::put_u64(out, pos, number);
-    term::put_bytes(out, pos, " of ");
-    term::put_u64(out, pos, count);
+    term::put_bytes(out, pos, "\x1b[H  WORD GUESS   ");
+    if daily {
+        term::put_bytes(out, pos, "DAILY ");
+        term::put_bytes(out, pos, date_text);
+    } else {
+        term::put_bytes(out, pos, "puzzle ");
+        term::put_u64(out, pos, number);
+        term::put_bytes(out, pos, " of ");
+        term::put_u64(out, pos, count);
+    }
     term::put_bytes(out, pos, "\x1b[K\n\n");
 
     for r in 0..core::TRIES {
@@ -121,11 +205,19 @@ fn render(out: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, r
     if say == SAY_WON {
         term::put_bytes(out, pos, "GOT IT IN ");
         term::put_u64(out, pos, rows);
-        term::put_bytes(out, pos, "   N or ENTER: NEXT WORD   ESC: QUIT");
+        if daily {
+            term::put_bytes(out, pos, "   ENTER: LEAVE   ESC: QUIT");
+        } else {
+            term::put_bytes(out, pos, "   N or ENTER: NEXT WORD   ESC: QUIT");
+        }
     } else if say == SAY_LOST {
         term::put_bytes(out, pos, "IT WAS ");
         term::put_bytes(out, pos, answer);
-        term::put_bytes(out, pos, "   N or ENTER: NEXT WORD   ESC: QUIT");
+        if daily {
+            term::put_bytes(out, pos, "   ENTER: LEAVE   ESC: QUIT");
+        } else {
+            term::put_bytes(out, pos, "   N or ENTER: NEXT WORD   ESC: QUIT");
+        }
     } else if say == SAY_SHORT {
         term::put_bytes(out, pos, "TYPE ALL FIVE LETTERS FIRST");
     } else if say == SAY_UNKNOWN {
@@ -133,7 +225,23 @@ fn render(out: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, r
     } else {
         term::put_bytes(out, pos, "A-Z TYPE   ENTER GUESS   BACKSPACE DELETE   ESC QUIT");
     }
-    term::put_bytes(out, pos, "\x1b[K\n\n  ");
+    term::put_bytes(out, pos, "\x1b[K\n");
+    // The daily challenge's result code, once there is one: what to share.
+    if code_len > 0u64 {
+        term::put_bytes(out, pos, "\n  RESULT CODE  ");
+        for i in 0..code_len {
+            if i < code.len {
+                out[pos] = code[i];
+                pos = pos +% 1u64;
+            }
+        }
+        term::put_bytes(out, pos, "\n  (check one with:  wordguess daily check <code>)\x1b[K\n");
+    }
+    if stats.len >= core::STATS_LEN {
+        term::put_bytes(out, pos, "\n");
+        put_statistics(out, pos, stats, true);
+    }
+    term::put_bytes(out, pos, "\n  ");
 
     put_key_row(out, pos, "QWERTYUIOP", guesses, marks, shown);
     put_key_row(out, pos, " ASDFGHJKL ", guesses, marks, shown);
@@ -143,12 +251,182 @@ fn render(out: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, r
 
 @verify(checked)
 fn draw(frame: inout MutSlice<u8>, guesses: MutSlice<u8>, marks: MutSlice<u8>, rows: u64, typed: MutSlice<u8>, typed_len: u64,
-        say: u64, answer: Slice<u8>, number: u64, count: u64) -> void effect(io)
+        say: u64, answer: Slice<u8>, number: u64, count: u64, daily: bool, date_text: Slice<u8>, code: MutSlice<u8>, code_len: u64, stats: Slice<u64>) -> void effect(io)
     requires(guesses.len >= core::HISTORY_LEN)
     requires(marks.len >= guesses.len)
+    requires(code.len >= code_len)
 {
-    let flen: u64 = render(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count);
+    let flen: u64 = render(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count, daily, date_text, code, code_len, stats);
     let _w: i64 = os::stdout_write(frame[0..flen]);
+}
+
+// What checking a code says.
+@verify(checked)
+fn say_check(r: u64, claim_day: u64, guesses: u64, out: inout MutSlice<u8>, date: MutSlice<u8>) -> u64 effect(pure)
+    requires(date.len >= 10u64)
+{
+    let mut pos: u64 = 0u64;
+    term::put_bytes(out, pos, "wordguess daily");
+    if claim_day <= core::DAY_MAX {
+        core::put_date(date, claim_day);
+        term::put_bytes(out, pos, " ");
+        term::put_bytes(out, pos, date);
+    }
+    term::put_bytes(out, pos, ": ");
+    if r == core::CHECK_OK {
+        if guesses == 0u64 {
+            term::put_bytes(out, pos, "lost, valid\n");
+        } else {
+            term::put_bytes(out, pos, "won in ");
+            term::put_u64(out, pos, guesses);
+            term::put_bytes(out, pos, ", valid\n");
+        }
+    } else if r == core::CHECK_WRONG {
+        term::put_bytes(out, pos, "not a code of that day (changed, or made for another day or list)\n");
+    } else if r == core::CHECK_NO_WORD {
+        term::put_bytes(out, pos, "cannot check: the word list has no words\n");
+    } else {
+        term::put_bytes(out, pos, "not a result code\n");
+    }
+    return pos;
+}
+
+// Whether an argument was meant to be a date: ten characters, digits around
+// two dashes.
+@verify(checked)
+fn looks_like_date(arg: Slice<u8>) -> bool effect(pure) {
+    if arg.len != 10u64 {
+        return false;
+    }
+    if arg[4] != b'-' || arg[7] != b'-' {
+        return false;
+    }
+    for i in 0u64..10u64 {
+        if i == 4u64 || i == 7u64 {
+            continue;
+        }
+        if arg[i] < b'0' || arg[i] > b'9' {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A path kept in its own buffer, since the argument buffer is reused: its
+// length, 0 when it does not fit.
+@verify(checked)
+fn keep_path(arg: Slice<u8>, dst: MutSlice<u8>) -> u64 effect(pure) {
+    if arg.len == 0u64 || arg.len > dst.len {
+        return 0u64;
+    }
+    for i in 0u64..arg.len {
+        dst[i] = arg[i];
+    }
+    return arg.len;
+}
+
+// Today's challenge was played already: what came of it, its code, and the
+// statistics, without a terminal. The exit code of the game.
+@verify(checked)
+fn say_played(list: Slice<u8>, day: u64, tries: u64, stats: Slice<u64>, out: inout MutSlice<u8>, code: inout MutSlice<u8>,
+              scratch: inout MutSlice<u8>, out32: inout MutSlice<u8>, date: MutSlice<u8>) -> u64 effect(io)
+    requires(date.len >= 10u64)
+    requires(scratch.len >= 16u64)
+    requires(out32.len >= 32u64)
+    requires(out.len >= core::CODE_LEN)
+    requires(code.len >= core::CODE_LEN)
+{
+    if day > core::DAY_MAX {
+        return 2u64;
+    }
+    let mut g: u64 = tries;
+    if g > core::TRIES {
+        g = 0u64;
+    }
+    // The code again, for sharing: it needs the day's word.
+    let answer: Slice<u8> = core::daily_word(list, day);
+    let mut len: u64 = 0u64;
+    if answer.len == core::WORD_LEN {
+        disjoint_check(answer, scratch);
+        disjoint_check(answer, out32);
+        disjoint_check(answer, out);
+        disjoint_check(answer, code);
+        len = core::daily_code(answer, day, g, scratch, out32, code);
+    }
+    let mut pos: u64 = 0u64;
+    term::put_bytes(out, pos, "wordguess daily ");
+    core::put_date(date, day);
+    term::put_bytes(out, pos, date);
+    if g > 0u64 {
+        term::put_bytes(out, pos, ": already played today, won in ");
+        term::put_u64(out, pos, g);
+        term::put_bytes(out, pos, " tries\n");
+    } else {
+        term::put_bytes(out, pos, ": already played today, not solved\n");
+    }
+    if len > 0u64 {
+        term::put_bytes(out, pos, "  RESULT CODE  ");
+        for i in 0u64..len {
+            out[pos] = code[i];
+            pos = pos +% 1u64;
+        }
+        term::put_bytes(out, pos, "\n  (check one with:  wordguess daily check <code>)\n");
+    }
+    term::put_bytes(out, pos, "\n");
+    put_statistics(out, pos, stats, false);
+    let _w: i64 = os::stdout_write(out[0..pos]);
+    return 0u64;
+}
+
+// Why a fetch came to nothing, for the player: the message, in `out`.
+@verify(checked)
+fn say_fetch_error(code: i64, out: inout MutSlice<u8>) -> u64 effect(pure) {
+    let mut pos: u64 = 0u64;
+    term::put_bytes(out, pos, "wordguess: fetch: ");
+    if code == https::E_TIMEOUT {
+        term::put_bytes(out, pos, "the server did not answer in time\n");
+    } else if code == https::E_ARG {
+        term::put_bytes(out, pos, "the host or the path has a space or a control character in it\n");
+    } else if code == https::E_WRITE {
+        term::put_bytes(out, pos, "the connection broke while sending\n");
+    } else if code == https::E_EOF {
+        term::put_bytes(out, pos, "the server closed the connection inside a record\n");
+    } else if code == https::E_RECORD {
+        term::put_bytes(out, pos, "the server sent what is not a TLS 1.3 record\n");
+    } else if code == https::E_HELLO {
+        term::put_bytes(out, pos, "the server did not answer the hello (TLS 1.3 with X25519, ChaCha20-Poly1305 and a P-256 certificate is needed)\n");
+    } else if code == https::E_UNEXPECTED {
+        term::put_bytes(out, pos, "the server sent a record where none was expected\n");
+    } else if code == https::E_HTTP {
+        term::put_bytes(out, pos, "the answer is not HTTP/1.1\n");
+    } else if code == https::E_CHUNKED {
+        term::put_bytes(out, pos, "the body came chunked, which is not read\n");
+    } else if code == https::E_TOO_LONG {
+        term::put_bytes(out, pos, "the answer is too long, or the certificate is\n");
+    } else if code <= https::ALERT_BASE && code > https::ALERT_BASE - 256i64 {
+        term::put_bytes(out, pos, "the server sent alert ");
+        term::put_u64(out, pos, https::alert_of(code));
+        term::put_bytes(out, pos, "\n");
+    } else if code <= https::STATUS_BASE && code > https::STATUS_BASE - 1000i64 {
+        term::put_bytes(out, pos, "the server answered HTTP ");
+        term::put_u64(out, pos, https::status_of(code));
+        term::put_bytes(out, pos, "\n");
+    } else if code == -25i64 {
+        term::put_bytes(out, pos, "the certificate is not the one pinned\n");
+    } else if code == -111i64 {
+        term::put_bytes(out, pos, "connection refused\n");
+    } else if code < 0i64 && code > -200i64 {
+        term::put_bytes(out, pos, "connecting failed (errno ");
+        term::put_u64(out, pos, (0i64 -% code) as u64);
+        term::put_bytes(out, pos, ")\n");
+    } else if code < 0i64 && code > -100i64 {
+        term::put_bytes(out, pos, "the handshake failed (");
+        term::put_u64(out, pos, (0i64 -% code) as u64);
+        term::put_bytes(out, pos, ")\n");
+    } else {
+        term::put_bytes(out, pos, "it did not work\n");
+    }
+    return pos;
 }
 
 @verify(checked)
@@ -163,14 +441,49 @@ fn main() -> u64 effect(io) {
         let frame: MutSlice<u8> = mem.alloc_slice::<u8>(4096u64);
         let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
         let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        // For the daily challenge: its result code, and what making one needs.
+        let code: MutSlice<u8> = mem.alloc_slice::<u8>(core::CODE_LEN);
+        let scratch: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let out32: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let date_text: MutSlice<u8> = mem.alloc_slice::<u8>(10u64);
+        // The statistics of the daily challenges: in memory, and the file they
+        // are kept in as it was read and as it is written out.
+        let stats: MutSlice<u64> = mem.alloc_slice::<u64>(core::STATS_LEN);
+        let sfile: MutSlice<u8> = mem.alloc_slice::<u8>(1024u64);
+        let written: MutSlice<u8> = mem.alloc_slice::<u8>(1024u64);
+        let spath: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let mut spath_len: u64 = 0u64;
+        // `fetch`: the server the word list comes from over HTTPS, and what
+        // that needs. `fetch_slot` is which of its five arguments comes next,
+        // and 5 once they are all in.
+        let fip: MutSlice<u8> = mem.alloc_slice::<u8>(4u64);
+        let fhost: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let fpath: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let fpin: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let mut fport: u32 = 0u32;
+        let mut fhost_len: u64 = 0u64;
+        let mut fpath_len: u64 = 0u64;
+        let mut fetch: bool = false;
+        let mut fetch_slot: u64 = 0u64;
+        // `list` after them: print what was fetched and leave.
+        let mut show_list: bool = false;
 
         // The word list: the built-in one, or a file with one word per line.
         let mut list: Slice<u8> = core::WORDS;
         let mut has_list: bool = false;
         // The puzzle to start with; 0 is a random one.
         let mut first: u64 = 0u64;
+        // The daily challenge: `daily` says whether this is one, and `daily_day` is
+        // its day (0 until today's is looked up). An ordinary game has both zeroed,
+        // so the day is always in the range the result code can carry.
+        let mut daily: bool = false;
+        let mut daily_day: u64 = 0u64;
+        // `daily check <code>`: the code to check, and whether to.
+        let mut check: bool = false;
+        let mut code_arg: Slice<u8> = code[0..0];
         let args: u64 = os::arg_count();
         let mut slot: u64 = 1u64;
+        let mut idx: u64 = 0u64;
         while slot < args {
             let n: i64 = os::arg_copy(slot, abuf);
             slot = slot +% 1u64;
@@ -182,12 +495,111 @@ fn main() -> u64 effect(io) {
                 return 2u64;
             }
             let arg: Slice<u8> = abuf[0..(n as u64)];
+            // The daily challenge's words: `daily`, then a date or `check`, then the
+            // code. Anything else is a puzzle number or a word list file, as usual.
+            // The five arguments of `fetch`, in their order.
+            if fetch && fetch_slot < 5u64 {
+                if fetch_slot == 0u64 {
+                    if https::parse_ipv4(arg, fip) != 4u64 {
+                        let _e: i64 = os::stderr_write("wordguess: fetch wants an IPv4 address, not a name\n");
+                        return 2u64;
+                    }
+                } else if fetch_slot == 1u64 {
+                    let p: i64 = str::str_parse_u64(arg);
+                    if p < 1i64 || p > 65535i64 {
+                        let _e: i64 = os::stderr_write("wordguess: fetch wants a port from 1 to 65535\n");
+                        return 2u64;
+                    }
+                    fport = p as u32;
+                } else if fetch_slot == 2u64 {
+                    if arg.len == 0u64 || arg.len > 253u64 || !https::is_token(arg) {
+                        let _e: i64 = os::stderr_write("wordguess: fetch wants a host name\n");
+                        return 2u64;
+                    }
+                    fhost_len = keep_path(arg, fhost);
+                } else if fetch_slot == 3u64 {
+                    if !https::is_path(arg) || arg.len > fpath.len {
+                        let _e: i64 = os::stderr_write("wordguess: fetch wants a path that starts with a slash\n");
+                        return 2u64;
+                    }
+                    fpath_len = keep_path(arg, fpath);
+                } else {
+                    if https::parse_pin(arg, fpin) != 32u64 {
+                        let _e: i64 = os::stderr_write("wordguess: fetch wants the certificate's SHA-256 as 64 hex digits\n");
+                        return 2u64;
+                    }
+                }
+                fetch_slot = fetch_slot +% 1u64;
+                continue;
+            }
+            if fetch && str::str_eq(arg, "list") {
+                show_list = true;
+                continue;
+            }
+            // `daily` after the pin: the day's challenge from the fetched list.
+            if fetch && !daily && !check && str::str_eq(arg, "daily") {
+                daily = true;
+                idx = 1u64;
+                continue;
+            }
+            if idx == 0u64 {
+                idx = idx +% 1u64;
+                if str::str_eq(arg, "daily") {
+                    daily = true;
+                    continue;
+                }
+                if str::str_eq(arg, "fetch") {
+                    fetch = true;
+                    continue;
+                }
+            } else if daily && idx == 1u64 && !check {
+                idx = idx +% 1u64;
+                if str::str_eq(arg, "check") {
+                    check = true;
+                    continue;
+                }
+                let day: u64 = core::parse_date(arg);
+                if day != core::NONE {
+                    daily_day = day;
+                    continue;
+                }
+                // Anything else is the statistics file, unless it was meant to be a date.
+                if looks_like_date(arg) {
+                    let _e: i64 = os::stderr_write("wordguess: daily wants a date as YYYY-MM-DD\n");
+                    return 2u64;
+                }
+                spath_len = keep_path(arg, spath);
+                continue;
+            } else if daily && idx == 2u64 && !check && daily_day != 0u64 {
+                // The statistics file, when it follows a date; without a date it
+                // came right after `daily`, and this is a word list as usual.
+                idx = idx +% 1u64;
+                if spath_len == 0u64 {
+                    spath_len = keep_path(arg, spath);
+                }
+                continue;
+            } else if daily && idx == 2u64 && check {
+                idx = idx +% 1u64;
+                // The code, kept in its own buffer: `abuf` is reused by the next argument.
+                if n > (code.len as i64) {
+                    let _e: i64 = os::stderr_write("wordguess: not a result code\n");
+                    return 2u64;
+                }
+                for i in 0..(n as u64) {
+                    code[i] = abuf[i];
+                }
+                code_arg = code[0..(n as u64)];
+                continue;
+            }
             let v: i64 = str::str_parse_u64(arg);
             if v > 0i64 {
                 // A number is the puzzle to start with; the first one counts.
                 if first == 0u64 {
                     first = v as u64;
                 }
+            } else if fetch {
+                let _e: i64 = os::stderr_write("wordguess: fetch takes the list from the server; nothing else is wanted\n");
+                return 2u64;
             } else if !has_list {
                 has_list = true;
                 let got: i64 = os::read_file(arg, text);
@@ -203,27 +615,122 @@ fn main() -> u64 effect(io) {
             }
         }
 
+        if fetch {
+            // The list over HTTPS, in place of a file.
+            if fetch_slot != 5u64 {
+                let _e: i64 = os::stderr_write("usage: wordguess fetch <ip> <port> <host> <path> <sha256-pin> [daily [date] [statistics-file]] [number] | list\n");
+                return 2u64;
+            }
+            if fhost_len == 0u64 || fhost_len > 253u64 || fpath_len == 0u64 {
+                let _e: i64 = os::stderr_write("wordguess: fetch wants a host and a path\n");
+                return 2u64;
+            }
+            let got: i64 = https::fetch(fip[0..4], fport, fhost[0..fhost_len], fpath[0..fpath_len], fpin[0..32], text, os::monotonic_ms());
+            if got < 0i64 {
+                let len: u64 = say_fetch_error(got, frame);
+                let _e: i64 = os::stderr_write(frame[0..len]);
+                return 2u64;
+            }
+            if (got as u64) > text.len {
+                let _e: i64 = os::stderr_write("wordguess: fetch: it did not work\n");
+                return 2u64;
+            }
+            if show_list {
+                let _w: i64 = os::stdout_write(text[0..(got as u64)]);
+                return 0u64;
+            }
+            list = text[0..(got as u64)];
+        }
+
         let count: u64 = core::word_count(list);
         if count < 1u64 {
             let _e: i64 = os::stderr_write("wordguess: the word list has no five-letter words\n");
             return 2u64;
         }
 
+        if daily && daily_day == 0u64 {
+            // Today: the wall clock, in days. Past 9999 it is clamped to the last day.
+            let mut now: u64 = os::realtime_sec() / 86400u64;
+            if now > core::DAY_MAX {
+                now = core::DAY_MAX;
+            }
+            daily_day = now;
+        }
+        if daily_day > core::DAY_MAX {
+            let _e: i64 = os::stderr_write("wordguess: that date is past 9999-12-31\n");
+            return 2u64;
+        }
+
+        // Today's challenge is played once when its statistics are kept: the
+        // date of the last one in the file says whether it was.
+        let mut has_stats: bool = false;
+        if daily && spath_len > 0u64 {
+            let mut today: u64 = os::realtime_sec() / 86400u64;
+            if today > core::DAY_MAX {
+                today = core::DAY_MAX;
+            }
+            if daily_day == today {
+                has_stats = true;
+            }
+        }
+        if has_stats {
+            let n: i64 = os::read_file(spath[0..spath_len], sfile);
+            if n > 0i64 && n < (sfile.len as i64) {
+                let mut last_day: u64 = 0u64;
+                let mut last_tries: u64 = 0u64;
+                let kept: bool = core::read_stats(sfile, (n as u64), stats, last_day, last_tries, date_text);
+                if kept && last_day == daily_day {
+                    disjoint_check(list, frame);
+                    disjoint_check(list, code);
+                    disjoint_check(list, scratch);
+                    disjoint_check(list, out32);
+                    return say_played(list, daily_day, last_tries, stats, frame, code, scratch, out32, date_text);
+                }
+            }
+        }
+
+        // Checking a code needs no terminal.
+        if check {
+            if !daily || code_arg.len == 0u64 {
+                let _e: i64 = os::stderr_write("usage: wordguess daily check <code>\n");
+                return 2u64;
+            }
+            let claim: core::Claim = core::parse_code(code_arg);
+            disjoint_check(list, scratch);
+            disjoint_check(list, out32);
+            let r: u64 = core::check_code(list, code_arg, scratch, out32);
+            let len: u64 = say_check(r, claim.day, claim.guesses, frame, date_text);
+            let _w: i64 = os::stdout_write(frame[0..len]);
+            if r == core::CHECK_OK {
+                return 0u64;
+            }
+            return 1u64;
+        }
+
         if term::raw_mode(true) != 0i64 {
             let _e: i64 = os::stderr_write("wordguess: needs a terminal on stdin, e.g. scripts/play.sh /tmp/wordguess\n");
             return 2u64;
         }
-        let mut seed: u64 = term::random_seed(rnd);
+        let mut gen: random::Pcg64 = dice::seeded(term::random_seed(rnd));
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
         let mut quit: bool = false;
 
+        if daily {
+            core::put_date(date_text, daily_day);
+        }
+
         // The round asked for by number comes first; after that the words are random.
+        // The daily challenge is one round: the day's word, and then the result code.
         let mut pending: u64 = first;
+        // Whether the finished screen shows the statistics: once today's game is over.
+        let mut shown: u64 = 0u64;
         while !quit {
             let mut number: u64 = pending;
             pending = 0u64;
-            if number < 1u64 {
-                number = core::random_puzzle(count, seed);
+            if daily {
+                number = core::daily_number(count, daily_day);
+            } else if number < 1u64 {
+                number = core::random_puzzle(count, gen);
             }
             let answer: Slice<u8> = core::nth_word(list, core::puzzle_index(count, number));
             if answer.len != core::WORD_LEN {
@@ -231,14 +738,16 @@ fn main() -> u64 effect(io) {
                 let _e: i64 = os::stderr_write("wordguess: no word for this puzzle\n");
                 break;
             }
+            disjoint_check(answer, row);
             disjoint_check(answer, frame);
 
             let mut rows: u64 = 0u64;
             let mut typed_len: u64 = 0u64;
             let mut say: u64 = SAY_TYPE;
             let mut over: bool = false;
+            let mut code_len: u64 = 0u64;
             while !over && !quit {
-                draw(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count);
+                draw(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count, daily, date_text, code, code_len, stats[0..0]);
                 let key: u64 = term::wait_char(kbuf);
                 if key == term::KEY_QUIT {
                     quit = true;
@@ -282,10 +791,37 @@ fn main() -> u64 effect(io) {
                 }
             }
 
+            // The guesses the code and the statistics speak of: 0 for a loss.
+            let mut g: u64 = 0u64;
+            if over && say == SAY_WON {
+                g = rows;
+            }
+            if g > core::TRIES {
+                g = core::TRIES;
+            }
+            if over && daily {
+                // The code says the day, the guesses, and a tag under the day's
+                // word, which the game can find again to check it.
+                disjoint_check(answer, scratch);
+                disjoint_check(answer, out32);
+                disjoint_check(answer, code);
+                code_len = core::daily_code(answer, daily_day, g, scratch, out32, code);
+            }
+            if over && has_stats {
+                // Recorded, then shown; the file keeps it for the next start.
+                core::record_game(stats, say == SAY_WON, rows);
+                shown = core::STATS_LEN;
+                core::put_date(date_text, daily_day);
+                let n: u64 = core::write_stats(written, stats, date_text[0..10], g);
+                if n > 0u64 {
+                    let _saved: i64 = os::write_file(spath[0..spath_len], written[0..n]);
+                }
+            }
+
             // Leave the finished board on screen until the next word is asked for.
             let mut waiting: bool = true;
             while waiting && !quit {
-                draw(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count);
+                draw(frame, guesses, marks, rows, typed, typed_len, say, answer, number, count, daily, date_text, code, code_len, stats[0..shown]);
                 let key2: u64 = term::wait_char(kbuf);
                 if key2 == term::KEY_QUIT {
                     quit = true;
@@ -293,10 +829,151 @@ fn main() -> u64 effect(io) {
                     waiting = false;
                 }
             }
+            if daily {
+                // One word a day.
+                quit = true;
+            }
         }
 
         let _raw_off: i64 = term::raw_mode(false);
         let _show: i64 = os::stdout_write("\x1b[?25h\n");
+    }
+    return 0u64;
+}
+
+// ========================================================================= //
+// Tests
+// ========================================================================= //
+
+// Whether `text` is somewhere in the first `len` bytes of `buf`.
+@verify(checked)
+fn find_text(buf: Slice<u8>, len: u64, text: Slice<u8>) -> bool effect(pure) {
+    if text.len > len {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i +% text.len <= len {
+        let mut same: bool = true;
+        let mut k: u64 = 0u64;
+        while k < text.len {
+            if buf[i +% k] != text[k] {
+                same = false;
+            }
+            k = k +% 1u64;
+        }
+        if same {
+            return true;
+        }
+        i = i +% 1u64;
+    }
+    return false;
+}
+
+// The daily challenge's screens: the date in the title, the way out once it is over,
+// the result code under the board, and what checking a code says.
+@verify(checked)
+@test
+fn test_the_daily_screens() -> u64 effect(pure) {
+    arena mem(32768u64) {
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
+        let guesses: MutSlice<u8> = mem.alloc_slice::<u8>(core::HISTORY_LEN);
+        let marks: MutSlice<u8> = mem.alloc_slice::<u8>(core::HISTORY_LEN);
+        let typed: MutSlice<u8> = mem.alloc_slice::<u8>(core::WORD_LEN);
+        let code: MutSlice<u8> = mem.alloc_slice::<u8>(core::CODE_LEN);
+        let scratch: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let out32: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let date_text: MutSlice<u8> = mem.alloc_slice::<u8>(10u64);
+        let stats: MutSlice<u64> = mem.alloc_slice::<u64>(core::STATS_LEN);
+        core::put_date(date_text, 20815u64);
+        disjoint_check(core::WORDS, scratch);
+        disjoint_check(core::WORDS, out32);
+        disjoint_check(core::WORDS, code);
+
+        // Before the first guess: the date where a numbered game has its number.
+        let pos: u64 = render(out, guesses, marks, 0u64, typed, 0u64, SAY_TYPE, "QUIRK", 5u64, 10u64, true, date_text, code, 0u64, stats[0..0]);
+        if !find_text(out, pos, "\x1b[H  WORD GUESS   DAILY 2026-12-28\x1b[K") { return 1u64; }
+        if find_text(out, pos, "puzzle") || find_text(out, pos, "RESULT CODE") { return 2u64; }
+        let pos_0: u64 = render(out, guesses, marks, 0u64, typed, 0u64, SAY_TYPE, "QUIRK", 5u64, 10u64, false, date_text, code, 0u64, stats[0..0]);
+        if !find_text(out, pos_0, "\x1b[H  WORD GUESS   puzzle 5 of 10\x1b[K") { return 3u64; }
+        if find_text(out, pos_0, "DAILY") { return 4u64; }
+
+        // Won in three, and lost: the way out, then the code.
+        let answer: Slice<u8> = core::daily_word(core::WORDS, 20815u64);
+        if answer.len != core::WORD_LEN { return 5u64; }
+        disjoint_check(answer, scratch);
+        disjoint_check(answer, out32);
+        disjoint_check(answer, code);
+        disjoint_check(answer, out);
+        let len: u64 = core::daily_code(answer, 20815u64, 3u64, scratch, out32, code);
+        let pos_1: u64 = render(out, guesses, marks, 3u64, typed, 0u64, SAY_WON, answer, 5u64, 10u64, true, date_text, code, len, stats[0..0]);
+        if !find_text(out, pos_1, "GOT IT IN 3   ENTER: LEAVE   ESC: QUIT\x1b[K\n") { return 6u64; }
+        if !find_text(out, pos_1, "\n  RESULT CODE  RWD-20261228-3-593573f9c46b\n  (check one with:  wordguess daily check <code>)\x1b[K\n\n  ") { return 7u64; }
+        if find_text(out, pos_1, "NEXT WORD") { return 8u64; }
+        core::daily_code(answer, 20815u64, 0u64, scratch, out32, code);
+        let pos_2: u64 = render(out, guesses, marks, 6u64, typed, 0u64, SAY_LOST, answer, 5u64, 10u64, true, date_text, code, len, stats[0..0]);
+        if !find_text(out, pos_2, "  IT WAS GIVEN   ENTER: LEAVE   ESC: QUIT\x1b[K\n") { return 9u64; }
+        if !find_text(out, pos_2, "  RESULT CODE  RWD-20261228-0-d09bcd38dec6\n") { return 10u64; }
+        // A numbered game ends as before: the next word, no code.
+        let mut pos_3: u64 = render(out, guesses, marks, 6u64, typed, 0u64, SAY_LOST, answer, 5u64, 10u64, false, date_text, code, 0u64, stats[0..0]);
+        if !find_text(out, pos_3, "  IT WAS GIVEN   N or ENTER: NEXT WORD   ESC: QUIT\x1b[K\n") { return 11u64; }
+        if find_text(out, pos_3, "RESULT CODE") { return 12u64; }
+
+        // What checking says.
+        pos_3 = say_check(core::CHECK_OK, 20815u64, 3u64, out, date_text);
+        if !find_text(out, pos_3, "wordguess daily 2026-12-28: won in 3, valid\n") { return 13u64; }
+        pos_3 = say_check(core::CHECK_OK, 20815u64, 0u64, out, date_text);
+        if !find_text(out, pos_3, "wordguess daily 2026-12-28: lost, valid\n") { return 14u64; }
+        pos_3 = say_check(core::CHECK_WRONG, 20815u64, 3u64, out, date_text);
+        if !find_text(out, pos_3, "wordguess daily 2026-12-28: not a code of that day (changed, or made for another day or list)\n") { return 15u64; }
+        pos_3 = say_check(core::CHECK_MALFORMED, core::NONE, 0u64, out, date_text);
+        if !find_text(out, pos_3, "wordguess daily: not a result code\n") { return 16u64; }
+        pos_3 = say_check(core::CHECK_NO_WORD, 20815u64, 1u64, out, date_text);
+        if !find_text(out, pos_3, "wordguess daily 2026-12-28: cannot check: the word list has no words\n") { return 17u64; }
+
+        // Without the statistics the screen has no such block (the screen of the
+        // won game above is still in the buffer).
+        if find_text(out, pos_1, "STATISTICS") { return 19u64; }
+
+        // The statistics under the code once the day's game is over and kept in
+        // a file: five games, four won, the bars at most ten columns wide.
+        stats[0] = 5u64;
+        stats[1] = 4u64;
+        stats[2] = 1u64;
+        stats[3] = 3u64;
+        stats[4] = 3u64;
+        stats[5] = 0u64;
+        stats[6] = 1u64;
+        stats[7] = 1u64;
+        stats[8] = 0u64;
+        stats[9] = 1u64;
+        core::daily_code(answer, 20815u64, 3u64, scratch, out32, code);
+        let pos_4: u64 = render(out, guesses, marks, 3u64, typed, 0u64, SAY_WON, answer, 5u64, 10u64, true, date_text, code, len, stats[0..core::STATS_LEN]);
+        if !find_text(out, pos_4, "  RESULT CODE  RWD-20261228-3-593573f9c46b\n  (check one with:  wordguess daily check <code>)\x1b[K\n\n  STATISTICS   played 5   won 4   streak 1   best 3\x1b[K\n   1 | ########## 3\x1b[K\n   2 |  0\x1b[K\n   3 | ### 1\x1b[K\n   4 | ### 1\x1b[K\n   5 |  0\x1b[K\n   6 | ### 1\x1b[K\n\n  ") { return 18u64; }
+        // An argument meant to be a date.
+        if !looks_like_date("2026-13-01") || !looks_like_date("2026-12-29") { return 20u64; }
+        if looks_like_date("stats.json") || looks_like_date("20261229") || looks_like_date("2026-12-9") { return 21u64; }
+    }
+    return 0u64;
+}
+
+// What a failed fetch says, for a few of the ways it can fail.
+@test
+@verify(checked)
+fn test_fetch_errors_are_explained() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(1024u64);
+        let mut pos: u64 = say_fetch_error(https::STATUS_BASE -% 404i64, out);
+        if !find_text(out, pos, "wordguess: fetch: the server answered HTTP 404\n") { return 1u64; }
+        pos = say_fetch_error(-25i64, out);
+        if !find_text(out, pos, "the certificate is not the one pinned\n") { return 2u64; }
+        pos = say_fetch_error(-111i64, out);
+        if !find_text(out, pos, "connection refused\n") { return 3u64; }
+        pos = say_fetch_error(https::E_TIMEOUT, out);
+        if !find_text(out, pos, "the server did not answer in time\n") { return 4u64; }
+        pos = say_fetch_error(https::ALERT_BASE -% 40i64, out);
+        if !find_text(out, pos, "the server sent alert 40\n") { return 5u64; }
+        pos = say_fetch_error(https::E_HELLO, out);
+        if !find_text(out, pos, "did not answer the hello") { return 6u64; }
     }
     return 0u64;
 }

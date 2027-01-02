@@ -7,7 +7,9 @@
 module raisin_g2048;
 
 import stdlib::os;
+import stdlib::random;
 import ./g2048_core as core;
+import ../common/rng as dice;
 import ../common/term as term;
 
 @verify(checked)
@@ -74,7 +76,7 @@ fn main() -> u64 effect(io) {
             let _e: i64 = os::stderr_write("2048: needs a terminal on stdin, e.g. scripts/play.sh /tmp/g2048\n");
             return 2u64;
         }
-        let mut seed: u64 = term::random_seed(rnd);
+        let mut gen: random::Pcg64 = dice::seeded(term::random_seed(rnd));
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
         let mut quit: bool = false;
 
@@ -82,8 +84,8 @@ fn main() -> u64 effect(io) {
             for i in 0..core::G_CELLS {
                 board[i] = 0u64;
             }
-            seed = core::spawn(board, seed);
-            seed = core::spawn(board, seed);
+            core::spawn(board, gen);
+            core::spawn(board, gen);
             let mut score: u64 = 0u64;
             let mut over: bool = false;
             let mut won: bool = false;
@@ -118,7 +120,7 @@ fn main() -> u64 effect(io) {
                 let gained: u64 = core::swipe(board, dir);
                 if core::moved(scratch, board) {
                     score = score +% gained;
-                    seed = core::spawn(board, seed);
+                    core::spawn(board, gen);
                     if core::max_tile(board) >= 2048u64 {
                         won = true;
                     }

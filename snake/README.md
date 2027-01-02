@@ -9,7 +9,7 @@
 | `snake_core.rsn` | 移动、转向、食物、碰撞 |
 | `snake.rsn` | 渲染和可玩主循环 |
 
-共享终端读写在 [`../common/term.rsn`](../common/term.rsn)。
+共享终端读写在 [`../common/term.rsn`](../common/term.rsn)，随机数在 [`../common/rng.rsn`](../common/rng.rsn)：`stdlib::random` 的 PCG64，种子取自 `os::getrandom`。食物落在蛇没占的格子里，每一格概率相同：先从空格数里抽一个序号，再按格序数过去；蛇占满全场时回到 (0, 0)。
 
 ## 构建
 
@@ -40,4 +40,4 @@ WASD 或方向键移动，不能直接反向。P 暂停，R 重开，Q 或 Esc �
 $RAISIN test snake/snake.rsn
 ```
 
-退出码非零即有测试失败。
+退出码非零即有测试失败。测试里有固定种子的 4000 次落食（四格长的蛇）：每个空格都被选中过，食物从未落在蛇身上；同一个种子落在同样的位置。

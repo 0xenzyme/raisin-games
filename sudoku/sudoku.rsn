@@ -13,8 +13,10 @@ module raisin_sudoku;
 import stdlib::os;
 import stdlib::str;
 import stdlib::option;
+import stdlib::random;
 import ./sudoku_core as core;
 import ../common/term as term;
+import ../common/rng as dice;
 
 // What a cell's `fixed` mark says besides the core's 0 (free) and 1 (a value of the
 // puzzle): 2 is a value that a hint put there. Both stay.
@@ -412,7 +414,7 @@ fn main() -> u64 effect(io) {
             let _e: i64 = os::stderr_write("sudoku: needs a terminal on stdin, e.g. scripts/play.sh /tmp/sudoku\n");
             return 2u64;
         }
-        let mut seed: u64 = term::random_seed(rnd);
+        let mut gen: random::Pcg64 = dice::seeded(term::random_seed(rnd));
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
 
         let mut number: u64 = first;
@@ -420,7 +422,7 @@ fn main() -> u64 effect(io) {
         let mut failed: bool = false;
         while !quit {
             if number < 1u64 {
-                number = core::random_below(1000000u64, seed) + 1u64;
+                number = dice::below(gen, 1000000u64) + 1u64;
             }
             let kept: u64 = make_puzzle(g, fixed, solution, order, sg, sfixed, starts, sstarts,
                                        rows, cols, boxes, size, level, number);

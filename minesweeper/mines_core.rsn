@@ -4,6 +4,9 @@ module mines_core;
 
 import stdlib::ringbuf;
 import stdlib::option;
+import stdlib::random;
+
+import ../common/rng as dice;
 
 const MINE: u8 = 1u8;
 const OPEN: u8 = 1u8;
@@ -22,15 +25,6 @@ struct Board {
     nums: MutSlice<u8>,
     cols: u64,
     rows: u64,
-}
-
-// splitmix64: the reference outputs from state 0 are asserted in the tests below.
-fn splitmix64(state: inout u64) -> u64 effect(pure) {
-    state = state +% 0x9E3779B97F4A7C15u64;
-    let mut z: u64 = state;
-    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
-    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
-    return z ^ (z >> 31u64);
 }
 
 impl Board {
@@ -108,12 +102,13 @@ impl Board {
     }
 
     // Lay out `count` mines, keeping the 3x3 block around the first click (safe_x, safe_y)
-    // clear, by drawing without replacement from `pool` (a scratch array of at least
-    // cols * rows u32). Returns false, leaving the board untouched, if there are not
-    // enough candidate cells. Advances `state`.
+    // clear: the candidate cells go into `pool` (a scratch array of at least cols * rows
+    // u64), `stdlib::random` shuffles them, and the first `count` are the mines, so every
+    // set of `count` cells is as likely. Returns false, leaving the board untouched, if
+    // there are not enough candidate cells. Advances `rng`.
     @verify(checked)
-    fn place_mines(inout self, pool: inout MutSlice<u32>, count: u64, safe_x: u64, safe_y: u64,
-                   state: inout u64) -> bool effect(pure) {
+    fn place_mines(inout self, pool: inout MutSlice<u64>, count: u64, safe_x: u64, safe_y: u64,
+                   rng: inout random::Pcg64) -> bool effect(pure) {
         let mut n: u64 = 0u64;
         for y in 0..self.rows {
             for x in 0..self.cols {
@@ -125,22 +120,16 @@ impl Board {
                 if n >= pool.len {
                     return false;
                 }
-                pool[n] = self.idx(x, y) as u32;
+                pool[n] = self.idx(x, y);
                 n = n +% 1u64;
             }
         }
         if count > n {
             return false;
         }
-        let mut i: u64 = 0u64;
-        while i < count {
-            let r: u64 = splitmix64(state);
-            let j: u64 = i +% (r % (n -% i));
-            let pick: u32 = pool[j];
-            pool[j] = pool[i];
-            pool[i] = pick;
-            self.mines[pick as u64] = MINE;
-            i = i +% 1u64;
+        random::shuffle_u64(rng, pool, n);
+        for i in 0..count {
+            self.mines[pool[i]] = MINE;
         }
         self.count_neighbors();
         return true;
@@ -325,25 +314,16 @@ impl Board {
     }
 }
 
-@test
-fn test_splitmix64_reference_vectors() -> u64 effect(pure) {
-    let mut s: u64 = 0u64;
-    if splitmix64(s) != 0xE220A8397B1DCDAFu64 { return 1u64; }
-    if splitmix64(s) != 0x6E789E6AA1B965F4u64 { return 2u64; }
-    if splitmix64(s) != 0x06C45D188009454Fu64 { return 3u64; }
-    if splitmix64(s) != 0xF88BB8A8724C81ECu64 { return 4u64; }
-    if splitmix64(s) != 0x1B39896A51A8749Bu64 { return 5u64; }
-    return 0u64;
-}
-
-// 6x5 board, 5 mines, first click at (2,2), state 0x1234567. Reference layout, computed
-// independently: mines at flat indices 28, 0, 27, 18, 1 and state 0x1715609F7D97B1D0 after.
+// 6x5 board, 5 mines, first click at (2,2), the generator from seed 0x1234567. Reference
+// layout, computed independently with a PCG64 written from O'Neill's specification: the
+// 21 candidate cells are shuffled, the first 5 are the mines, and the generator's next
+// word after the shuffle is 0x51D3DDE823DE4CBF.
 //
-//   **....
-//   .+++..
-//   .+++..
-//   *+++..
-//   ...**.
+//   .*....
+//   .....*
+//   *...*.
+//   ......
+//   ..*...
 @test
 fn test_place_mines_matches_reference_layout() -> u64 effect(pure) {
     arena mem(8192u64) {
@@ -351,33 +331,81 @@ fn test_place_mines_matches_reference_layout() -> u64 effect(pure) {
         let open: MutSlice<u8> = mem.alloc_slice::<u8>(30u64);
         let flags: MutSlice<u8> = mem.alloc_slice::<u8>(30u64);
         let nums: MutSlice<u8> = mem.alloc_slice::<u8>(30u64);
-        let pool: MutSlice<u32> = mem.alloc_slice::<u32>(30u64);
+        let pool: MutSlice<u64> = mem.alloc_slice::<u64>(30u64);
         let mut b: Board = Board::new(mines, open, flags, nums, 6u64, 5u64);
         b.reset();
-        let mut state: u64 = 0x1234567u64;
-        if !b.place_mines(pool, 5u64, 2u64, 2u64, state) { return 1u64; }
-        if state != 0x1715609F7D97B1D0u64 { return 2u64; }
+        let mut rng: random::Pcg64 = dice::seeded(0x1234567u64);
+        if !b.place_mines(pool, 5u64, 2u64, 2u64, rng) { return 1u64; }
+        if random::pcg64_next_u64(rng) != 0x51D3DDE823DE4CBFu64 { return 2u64; }
         if b.mine_count() != 5u64 { return 3u64; }
-        if !b.mine_at(0u64, 0u64) || !b.mine_at(1u64, 0u64) { return 4u64; }
-        if !b.mine_at(0u64, 3u64) { return 5u64; }
-        if !b.mine_at(3u64, 4u64) || !b.mine_at(4u64, 4u64) { return 6u64; }
+        if !b.mine_at(1u64, 0u64) { return 4u64; }
+        if !b.mine_at(5u64, 1u64) { return 5u64; }
+        if !b.mine_at(0u64, 2u64) || !b.mine_at(4u64, 2u64) { return 6u64; }
+        if !b.mine_at(2u64, 4u64) { return 7u64; }
         for y in 1..4u64 {
             for x in 1..4u64 {
-                if b.mine_at(x, y) { return 7u64; }
+                if b.mine_at(x, y) { return 8u64; }
             }
         }
-        if b.number(2u64, 2u64) != 0u8 { return 8u64; }
-        if b.number(1u64, 1u64) != 2u8 { return 9u64; }
-        if b.number(2u64, 0u64) != 1u8 { return 10u64; }
-        if b.number(4u64, 3u64) != 2u8 { return 11u64; }
-        if b.number(5u64, 4u64) != 1u8 { return 14u64; }
-        if b.number(4u64, 0u64) != 0u8 { return 15u64; }
+        if b.number(2u64, 2u64) != 0u8 { return 9u64; }
+        if b.number(0u64, 1u64) != 2u8 { return 10u64; }
+        if b.number(2u64, 0u64) != 1u8 { return 11u64; }
+        if b.number(5u64, 2u64) != 2u8 { return 12u64; }
+        if b.number(3u64, 3u64) != 2u8 { return 13u64; }
+        if b.number(2u64, 3u64) != 1u8 { return 14u64; }
+        if b.number(5u64, 4u64) != 0u8 { return 15u64; }
 
         // More mines than candidate cells: refused, board untouched.
         b.reset();
-        let mut again: u64 = 1u64;
-        if b.place_mines(pool, 22u64, 2u64, 2u64, again) { return 12u64; }
-        if b.mine_count() != 0u64 { return 13u64; }
+        let mut again: random::Pcg64 = dice::seeded(1u64);
+        if b.place_mines(pool, 22u64, 2u64, 2u64, again) { return 16u64; }
+        if b.mine_count() != 0u64 { return 17u64; }
+    }
+    return 0u64;
+}
+
+// Every layout is as likely: over 2100 deals of the board above each of the 21 candidate
+// cells is mined 500 times on average (the bounds allow seven standard deviations), the
+// nine around the click never, and there are always five.
+@test
+fn test_every_mine_layout_is_as_likely() -> u64 effect(pure) {
+    arena mem(8192u64) {
+        let mines: MutSlice<u8> = mem.alloc_slice::<u8>(30u64);
+        let open: MutSlice<u8> = mem.alloc_slice::<u8>(30u64);
+        let flags: MutSlice<u8> = mem.alloc_slice::<u8>(30u64);
+        let nums: MutSlice<u8> = mem.alloc_slice::<u8>(30u64);
+        let pool: MutSlice<u64> = mem.alloc_slice::<u64>(30u64);
+        let counts: MutSlice<u64> = mem.alloc_slice::<u64>(30u64);
+        let mut b: Board = Board::new(mines, open, flags, nums, 6u64, 5u64);
+        for i in 0..30u64 {
+            counts[i] = 0u64;
+        }
+        let mut rng: random::Pcg64 = dice::seeded(99u64);
+        for _deal in 0..2100u64 {
+            b.reset();
+            if !b.place_mines(pool, 5u64, 2u64, 2u64, rng) { return 1u64; }
+            if b.mine_count() != 5u64 { return 2u64; }
+            for y in 0..5u64 {
+                for x in 0..6u64 {
+                    if b.mine_at(x, y) {
+                        counts[y *% 6u64 +% x] = counts[y *% 6u64 +% x] +% 1u64;
+                    }
+                }
+            }
+        }
+        let mut total: u64 = 0u64;
+        for y in 0..5u64 {
+            for x in 0..6u64 {
+                let c: u64 = counts[y *% 6u64 +% x];
+                if x >= 1u64 && x <= 3u64 && y >= 1u64 && y <= 3u64 {
+                    if c != 0u64 { return 3u64; }
+                } else {
+                    if c < 350u64 || c > 650u64 { return 4u64; }
+                }
+                total = total +% c;
+            }
+        }
+        if total != 10500u64 { return 5u64; }
     }
     return 0u64;
 }

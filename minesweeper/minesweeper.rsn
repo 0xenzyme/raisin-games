@@ -4,25 +4,29 @@
 //   raisin build minesweeper/minesweeper.rsn -o /tmp/minesweeper --cpu scalar
 //   scripts/play.sh /tmp/minesweeper [cols=16] [rows=12] [mines] [best-time-file]
 //
-// With a best-time-file argument, the fastest win is kept there as milliseconds in
-// decimal text.
+// With a best-time-file argument, the fastest win on each board is kept there as
+// JSON: {"best": {"16x12/20": 12345}}, the name being columns x rows / mines and
+// the time in milliseconds.
 module raisin_minesweeper;
 
 import stdlib::os;
 import stdlib::str;
 import stdlib::option;
-import stdlib::result;
 import stdlib::ringbuf;
+import stdlib::random;
 import ./mines_core as core;
 import ../common/term as term;
+import ../common/jsondoc as jdoc;
+import ../common/rng as dice;
 
 const MIN_SIDE: u64 = 4u64;
 const MAX_COLS: u64 = 40u64;
 const MAX_ROWS: u64 = 30u64;
 
-// Why a best time could not be loaded.
-const BEST_UNREADABLE: u64 = 1u64;
-const BEST_UNPARSABLE: u64 = 2u64;
+// The room a best-time file may take: a few hundred boards.
+const FILE_BYTES: u64 = 8192u64;
+// The room for a board's name: three numbers and two signs.
+const NAME_BYTES: u64 = 80u64;
 
 // What a key press asks for.
 enum Action {
@@ -80,27 +84,135 @@ fn arg_u64(idx: u64, abuf: inout MutSlice<u8>) -> Option<u64> effect(io) {
     return Option::<u64>::Some(v as u64);
 }
 
+// A board's name in the best-time file: "columnsxrows/mines".
 @verify(checked)
-fn load_best(path: Slice<u8>, buf: inout MutSlice<u8>) -> Result<u64, u64> effect(io)
-    requires(buf.len >= 24)
+fn board_name(buf: MutSlice<u8>, cols: u64, rows: u64, mines: u64) -> u64 effect(pure)
+    ensures(result <= buf.len)
 {
-    let n: i64 = os::read_file(path, buf);
-    if n <= 0i64 {
-        return Result::<u64, u64>::Err(BEST_UNREADABLE);
-    }
-    let v: i64 = str::str_parse_u64(buf[0..(n as u64)]);
-    if v <= 0i64 {
-        return Result::<u64, u64>::Err(BEST_UNPARSABLE);
-    }
-    return Result::<u64, u64>::Ok(v as u64);
+    let mut at: u64 = jdoc::put_u64(buf, 0u64, cols);
+    at = jdoc::put_byte(buf, at, b'x');
+    at = jdoc::put_u64(buf, at, rows);
+    at = jdoc::put_byte(buf, at, b'/');
+    at = jdoc::put_u64(buf, at, mines);
+    return at;
 }
 
+// The best time stored for the board called `name`, in the "best" object of the
+// document in the first `len` bytes of `file`; 0 when there is none. A file of
+// an earlier version, a bare number, is not a JSON object: 0.
 @verify(checked)
-fn save_best(path: Slice<u8>, ms: u64, buf: inout MutSlice<u8>) -> i64 effect(io)
-    requires(buf.len >= 24)
+fn best_of(file: Slice<u8>, len: u64, name: Slice<u8>) -> u64 effect(pure) {
+    if len > file.len {
+        return 0u64;
+    }
+    let root: u64 = jdoc::document(file, len);
+    if root == len {
+        return 0u64;
+    }
+    if !jdoc::is_object(file, len, root) {
+        return 0u64;
+    }
+    let best: u64 = jdoc::find_member(file, len, root, "best");
+    if best == root || !jdoc::is_object(file, len, best) {
+        return 0u64;
+    }
+    let at: u64 = jdoc::find_member(file, len, best, name);
+    if at == best || !jdoc::is_number(file, len, at) {
+        return 0u64;
+    }
+    let end: u64 = jdoc::value_end(file, len, at);
+    if end < at {
+        return 0u64;
+    }
+    let v: u64 = jdoc::number_at(file, len, at, end);
+    if v == jdoc::NONE {
+        return 0u64;
+    }
+    return v;
+}
+
+// The best-time file written anew into `out`, with the time of the board called
+// `name` set to `ms`: what the file in the first `old_len` bytes of `old` had
+// for every other board, and every member it had besides "best", are kept as
+// they stood. Returns the length written, 0 when `out` could not hold it.
+@verify(checked)
+fn write_best(old: Slice<u8>, old_len: u64, out: inout MutSlice<u8>, name: Slice<u8>, ms: u64) -> u64 effect(pure)
+    ensures(result <= out.len)
 {
-    let n: u64 = str::str_fmt_u64(ms, buf);
-    return os::write_file(path, buf[0..n]);
+    let mut n_old: u64 = old_len;
+    if n_old > old.len {
+        n_old = 0u64;
+    }
+    // The file is written the way `stdlib::json` writes: a colon and a comma with
+    // nothing around them.
+    let mut at: u64 = jdoc::put_text(out, 0u64, "{\"best\":{");
+    at = jdoc::put_string(out, at, name);
+    at = jdoc::put_text(out, at, ":");
+    at = jdoc::put_u64(out, at, ms);
+    let root: u64 = jdoc::document(old, n_old);
+    if root != n_old && jdoc::is_object(old, n_old, root) {
+        // The other boards.
+        let best: u64 = jdoc::find_member(old, n_old, root, "best");
+        if best != root && jdoc::is_object(old, n_old, best) {
+            at = jdoc::copy_members_except(out, at, old, n_old, best, name, true);
+        }
+        at = jdoc::put_byte(out, at, b'}');
+        // What else the file had.
+        at = jdoc::copy_members_except(out, at, old, n_old, root, "best", true);
+    } else {
+        at = jdoc::put_byte(out, at, b'}');
+    }
+    at = jdoc::put_byte(out, at, b'}');
+    if at >= out.len {
+        return 0u64;
+    }
+    return at;
+}
+
+// The best-time file as text: a board's name, its time read back, the time of
+// another board and a member this version does not know kept through a save,
+// and the bare-number file of an earlier version read as no time.
+@test
+fn test_best_time_file() -> u64 effect(pure) {
+    arena mem(8192u64) {
+        let name: MutSlice<u8> = mem.alloc_slice::<u8>(NAME_BYTES);
+        let other_name: MutSlice<u8> = mem.alloc_slice::<u8>(NAME_BYTES);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(2048u64);
+        let n: u64 = board_name(name, 16u64, 12u64, 20u64);
+        if n != 8u64 { return 1u64; }
+        if !jdoc::text_is(name, n, 0u64, n, "16x12/20") { return 2u64; }
+        let keep: MutSlice<u8> = mem.alloc_slice::<u8>(2048u64);
+        // No file yet: one board.
+        let n2: u64 = write_best("", 0u64, out, name[0..n], 12345u64);
+        let want: Slice<u8> = "{\"best\":{\"16x12/20\":12345}}";
+        if n2 != want.len { return 3u64; }
+        if !jdoc::text_is(out, n2, 0u64, n2, want) { return 4u64; }
+        if best_of(out, n2, name[0..n]) != 12345u64 { return 5u64; }
+        // A win on another board keeps this one; a better time replaces it.
+        let other: u64 = board_name(other_name, 4u64, 4u64, 7u64);
+        let mut k: u64 = 0u64;
+        while k < n2 {
+            keep[k] = out[k];
+            k = k +% 1u64;
+        }
+        let n3: u64 = write_best(keep, n2, out, other_name[0..other], 999u64);
+        let want3: Slice<u8> = "{\"best\":{\"4x4/7\":999,\"16x12/20\":12345}}";
+        if n3 != want3.len { return 6u64; }
+        if !jdoc::text_is(out, n3, 0u64, n3, want3) { return 7u64; }
+        if best_of(out, n3, name[0..n]) != 12345u64 { return 8u64; }
+        if best_of(out, n3, other_name[0..other]) != 999u64 { return 9u64; }
+        // A member this version does not know survives, and the board's entry is replaced.
+        let withnote: Slice<u8> = "{\"note\": \"keep\", \"best\": {\"4x4/7\": 999, \"z\": 1}}";
+        let n4: u64 = write_best(withnote, withnote.len, out, other_name[0..other], 500u64);
+        let want4: Slice<u8> = "{\"best\":{\"4x4/7\":500,\"z\":1},\"note\":\"keep\"}";
+        if n4 != want4.len { return 10u64; }
+        if !jdoc::text_is(out, n4, 0u64, n4, want4) { return 11u64; }
+        // The bare number of an earlier version is no time.
+        let bare: Slice<u8> = "12345";
+        if best_of(bare, bare.len, name[0..n]) != 0u64 { return 12u64; }
+        if best_of(out, n4, name[0..n]) != 0u64 { return 13u64; }
+    }
+    return 0u64;
 }
 
 @verify(checked)
@@ -223,35 +335,13 @@ fn test_action_for_keys() -> u64 effect(pure) {
         }
         _ => { return 4u64; }
     }
-    // `Action` carries a payload, so it has no `==` (raisin#28): match the variant instead.
-    match action_for(term::KEY_DROP) {
-        Action::Reveal => {}
-        _ => { return 5u64; }
-    }
-    match action_for(term::KEY_CONFIRM) {
-        Action::Reveal => {}
-        _ => { return 6u64; }
-    }
-    match action_for(term::KEY_FLAG) {
-        Action::Flag => {}
-        _ => { return 7u64; }
-    }
-    match action_for(term::KEY_RESTART) {
-        Action::Restart => {}
-        _ => { return 8u64; }
-    }
-    match action_for(term::KEY_QUIT) {
-        Action::Quit => {}
-        _ => { return 9u64; }
-    }
-    match action_for(term::KEY_NONE) {
-        Action::Nothing => {}
-        _ => { return 10u64; }
-    }
-    match action_for(term::KEY_PAUSE) {
-        Action::Nothing => {}
-        _ => { return 11u64; }
-    }
+    if action_for(term::KEY_DROP) != Action::Reveal { return 5u64; }
+    if action_for(term::KEY_CONFIRM) != Action::Reveal { return 6u64; }
+    if action_for(term::KEY_FLAG) != Action::Flag { return 7u64; }
+    if action_for(term::KEY_RESTART) != Action::Restart { return 8u64; }
+    if action_for(term::KEY_QUIT) != Action::Quit { return 9u64; }
+    if action_for(term::KEY_NONE) != Action::Nothing { return 10u64; }
+    if action_for(term::KEY_PAUSE) != Action::Nothing { return 11u64; }
     return 0u64;
 }
 
@@ -263,12 +353,22 @@ fn test_clamp() -> u64 effect(pure) {
     return 0u64;
 }
 
+// The arena holds the largest board, 40x30: about 17 KB of buffers and the file, four
+// cell arrays and the candidate pool (10 bytes a cell), the 32 KB frame and the reveal
+// queue (8 bytes a cell), each allocation rounded up to 64 bytes: about 75 KB.
+const ARENA_BYTES: u64 = 131072u64;
+
 @verify(checked)
 fn main() -> u64 effect(io) {
-    arena mem(65536u64) {
+    arena mem(ARENA_BYTES) {
         let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
         let fbuf: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
-        let iobuf: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        // The best-time file as it was read and as it is written out, and the
+        // board's name in it.
+        let file: MutSlice<u8> = mem.alloc_slice::<u8>(FILE_BYTES);
+        let written: MutSlice<u8> = mem.alloc_slice::<u8>(FILE_BYTES);
+        let name: MutSlice<u8> = mem.alloc_slice::<u8>(NAME_BYTES);
+        let mut file_len: u64 = 0u64;
         let rnd: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
         let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
 
@@ -286,7 +386,7 @@ fn main() -> u64 effect(io) {
         let open: MutSlice<u8> = mem.alloc_slice::<u8>(cells);
         let flags: MutSlice<u8> = mem.alloc_slice::<u8>(cells);
         let nums: MutSlice<u8> = mem.alloc_slice::<u8>(cells);
-        let pool: MutSlice<u32> = mem.alloc_slice::<u32>(cells);
+        let pool: MutSlice<u64> = mem.alloc_slice::<u64>(cells);
         let frame: MutSlice<u8> = mem.alloc_slice::<u8>(32768u64);
         let mut b: core::Board = core::Board::new(mines, open, flags, nums, cols, rows);
         let mut queue: RingBuf<u64> = RingBuf::<u64>::new(mem, cells);
@@ -297,19 +397,22 @@ fn main() -> u64 effect(io) {
         }
         // The best-time file is only read and written when a path was given.
         let has_file: bool = path_len > 0i64;
+        let name_len: u64 = board_name(name, cols, rows, wanted);
         let mut best_ms: u64 = 0u64;
         if has_file {
-            let loaded: Result<u64, u64> = load_best(fbuf[0..(path_len as u64)], iobuf);
-            if loaded.is_ok() {
-                best_ms = loaded.unwrap_or(0u64);
+            // A file too long for the buffer is not ours, and is left alone.
+            let n: i64 = os::read_file(fbuf[0..(path_len as u64)], file);
+            if n > 0i64 && n < (file.len as i64) {
+                file_len = n as u64;
             }
+            best_ms = best_of(file, file_len, name[0..name_len]);
         }
 
         if term::raw_mode(true) != 0i64 {
             let _e: i64 = os::stderr_write("minesweeper: needs a terminal on stdin, e.g. scripts/play.sh /tmp/minesweeper\n");
             return 2u64;
         }
-        let mut rng: u64 = term::random_seed(rnd);
+        let mut gen: random::Pcg64 = dice::seeded(term::random_seed(rnd));
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
 
         let mut quit: bool = false;
@@ -353,7 +456,7 @@ fn main() -> u64 effect(io) {
                     Action::Reveal => {
                         if !started {
                             // Mines are placed after the first click, so it never hits one.
-                            if !b.place_mines(pool, wanted, cx, cy, rng) {
+                            if !b.place_mines(pool, wanted, cx, cy, gen) {
                                 quit = true;
                             }
                             started = true;
@@ -389,7 +492,17 @@ fn main() -> u64 effect(io) {
                 if best_ms == 0u64 || final_ms < best_ms {
                     best_ms = final_ms;
                     if has_file {
-                        let _saved: i64 = save_best(fbuf[0..(path_len as u64)], final_ms, iobuf);
+                        let n: u64 = write_best(file, file_len, written, name[0..name_len], final_ms);
+                        if n > 0u64 {
+                            let _saved: i64 = os::write_file(fbuf[0..(path_len as u64)], written[0..n]);
+                            // What was written is what the next save keeps the rest of.
+                            let mut k: u64 = 0u64;
+                            while k < n {
+                                file[k] = written[k];
+                                k = k +% 1u64;
+                            }
+                            file_len = n;
+                        }
                     }
                 }
             }

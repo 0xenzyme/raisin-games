@@ -2,6 +2,10 @@
 // Pure: no rendering, no input, no clock.
 module sudoku_core;
 
+import stdlib::random;
+
+import ../common/rng as dice;
+
 // A grid has size * size cells, size = bn * bn for a box side bn of 2, 3 or 4: 4x4,
 // 9x9 and 16x16. A cell holds 0 when it is empty, else its value 1..=size.
 const MAX_BOX: u64 = 4u64;
@@ -24,31 +28,14 @@ const ANY_STEPS: u64 = 0xFFFFFFFFFFFFFFFFu64;
 // stays, so the puzzle keeps more values than its target, and generating stays short.
 const DIG_STEPS: u64 = 100000u64;
 
-// splitmix64: the reference outputs from state 0 are asserted in the tests below.
-fn splitmix64(state: inout u64) -> u64 effect(pure) {
-    state = state +% 0x9E3779B97F4A7C15u64;
-    let mut z: u64 = state;
-    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
-    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
-    return z ^ (z >> 31u64);
-}
-
-// A random number below `n`. Advances `state`.
-fn random_below(n: u64, state: inout u64) -> u64 effect(pure)
-    requires(n > 0u64)
-    ensures(result < n)
-{
-    return splitmix64(state) % n;
-}
-
-// The random state puzzle number `number` starts from: the same number, size and
-// level always give the same puzzle.
-fn puzzle_seed(number: u64, size: u64, level: u64) -> u64 effect(pure) {
-    let mut s: u64 = (number *% 0x9E3779B97F4A7C15u64) +% (size *% 0xD1B54A32D192ED03u64)
-        +% (level *% 0x94D049BB133111EBu64);
-    let a: u64 = splitmix64(s);
-    let b: u64 = splitmix64(s);
-    return a ^ (b << 1u64);
+// The generator puzzle number `number` is made from: its number, size and level
+// mixed by SplitMix64, so the same three always give the same puzzle and neighbouring
+// numbers give unrelated ones.
+fn puzzle_generator(number: u64, size: u64, level: u64) -> random::Pcg64 effect(pure) {
+    let mut mix: random::SplitMix64 = random::splitmix64_seed(number);
+    let a: u64 = random::splitmix64_next(mix) ^ (size *% 0x9E3779B97F4A7C15u64);
+    let b: u64 = random::splitmix64_next(mix) ^ (level *% 0x94D049BB133111EBu64);
+    return dice::seeded(a ^ (b << 1u64));
 }
 
 // Sets or clears the bit of value `v` in the masks of the row, the column and the box
@@ -150,9 +137,7 @@ fn search(g: inout MutSlice<u8>, fixed: Slice<u8>, starts: Slice<u8>,
         for c in 0..size {
             let v: u8 = g[r * size + c];
             if fixed[r * size + c] != 0u8 {
-                // One cast, used for the check and the call: the prover does not tie two
-                // casts of the same value together (raisin#27). A given outside 1..=size makes the
-                // grid unsolvable.
+                // A given outside 1..=size makes the grid unsolvable.
                 let vu: u64 = v as u64;
                 if !(vu > 0u64 && vu <= size) {
                     return 0u64;
@@ -176,30 +161,18 @@ fn search(g: inout MutSlice<u8>, fixed: Slice<u8>, starts: Slice<u8>,
             rr = rr +% 1u64;
         }
     }
-    // The counters below change under `&&` guards. The prover takes the true branch of
-    // an `&&` in a loop for a loop header and widens what changed there, so a plain
-    // `+ 1u64` or `- 1u64` on them is rejected as a possible overflow; hence `+%`, `-%`
-    // (raisin#32).
     let mut go: bool = true;
     let mut left: u64 = steps;
     while go {
         if left == 0u64 {
             return UNKNOWN;
         }
-        left = left -% 1u64;
-        // Never false. The `&&` below makes the prover treat the joins of these loops as loop
-        // headers and widen what changed there, `size` included; the `% size` further down
-        // needs its range back (raisin#32).
-        if size > MAX_SIZE {
-            return 0u64;
-        }
+        left = left - 1u64;
         if rr < size && cc < size {
             // Take back the value this cell tried last, if any.
             let cur: u8 = g[rr * size + cc];
             let cu: u64 = cur as u64;
-            // `> 0u64` rather than `!= 0u64`: the prover does not turn the latter into a
-            // positive value for the preconditions of `mark` (raisin#34).
-            if cu > 0u64 && cu <= size {
+            if cu != 0u64 && cu <= size {
                 mark(rows, cols, boxes, size, bn, rr, cc, cu, false);
                 g[rr * size + cc] = 0u8;
             }
@@ -306,8 +279,7 @@ fn count_solutions(g: inout MutSlice<u8>, fixed: Slice<u8>, starts: inout MutSli
     for i in 0..(size * size) {
         starts[i] = 0u8;
     }
-    // `> 0u64`, not `!= 0u64`: see `search` (raisin#34).
-    if limit < 1u64 {
+    if limit == 0u64 {
         return 0u64;
     }
     return search(g, fixed, starts, rows, cols, boxes, size, bn, limit, ANY_STEPS);
@@ -399,10 +371,10 @@ fn givens_target(size: u64, level: u64) -> u64 effect(pure)
 }
 
 // Fills the free cells of `g` with a complete grid: `search` from an empty grid whose
-// cells each start at a random value. `fixed` is cleared first. Advances `state`.
+// cells each start at a random value. `fixed` is cleared first. Advances `rng`.
 fn fill_grid(g: inout MutSlice<u8>, fixed: inout MutSlice<u8>, starts: inout MutSlice<u8>,
              rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
-             size: u64, bn: u64, state: inout u64) -> bool effect(pure)
+             size: u64, bn: u64, rng: inout random::Pcg64) -> bool effect(pure)
     requires(g.len >= size * size)
     requires(fixed.len == g.len)
     requires(starts.len == g.len)
@@ -415,7 +387,7 @@ fn fill_grid(g: inout MutSlice<u8>, fixed: inout MutSlice<u8>, starts: inout Mut
     for r in 0..size {
         for c in 0..size {
             fixed[r * size + c] = 0u8;
-            starts[r * size + c] = random_below(size, state) as u8;
+            starts[r * size + c] = dice::below(rng, size) as u8;
         }
     }
     return search(g, fixed, starts, rows, cols, boxes, size, bn, 1u64, ANY_STEPS) == 1u64;
@@ -425,11 +397,11 @@ fn fill_grid(g: inout MutSlice<u8>, fixed: inout MutSlice<u8>, starts: inout Mut
 // at a time in the random order of `order`, as long as the puzzle keeps exactly one
 // solution, until `target` values remain or every cell was tried. A value also stays
 // when proving that takes more than DIG_STEPS. `fixed` ends up marking the values
-// that stay. Returns how many they are. Advances `state`; the other slices are scratch.
+// that stay. Returns how many they are. Advances `rng`; the other slices are scratch.
 fn dig(puzzle: inout MutSlice<u8>, fixed: inout MutSlice<u8>, order: inout MutSlice<u64>,
        sg: inout MutSlice<u8>, sfixed: inout MutSlice<u8>, sstarts: inout MutSlice<u8>,
        rows: inout MutSlice<u32>, cols: inout MutSlice<u32>, boxes: inout MutSlice<u32>,
-       size: u64, bn: u64, target: u64, state: inout u64) -> u64 effect(pure)
+       size: u64, bn: u64, target: u64, rng: inout random::Pcg64) -> u64 effect(pure)
     requires(puzzle.len >= size * size)
     requires(fixed.len == puzzle.len)
     requires(order.len == puzzle.len)
@@ -446,20 +418,12 @@ fn dig(puzzle: inout MutSlice<u8>, fixed: inout MutSlice<u8>, order: inout MutSl
         return 0u64;
     }
     let cells: u64 = size * size;
-    // A random order of the cells.
+    // A random order of the cells: the cell numbers, shuffled.
     for i in 0..cells {
         order[i] = i;
         sstarts[i] = 0u8;
     }
-    // `-%`: the interval of `size * size` is the slice bound's, [0, 2^48] (raisin#33).
-    let mut i: u64 = cells -% 1u64;
-    while i > 0u64 && i < cells {
-        let j: u64 = random_below(i + 1u64, state);
-        let t: u64 = order[i];
-        order[i] = order[j];
-        order[j] = t;
-        i = i - 1u64;
-    }
+    random::shuffle_u64(rng, order, cells);
     let mut kept: u64 = cells;
     for k in 0..cells {
         if kept <= target {
@@ -519,8 +483,8 @@ fn generate(puzzle: inout MutSlice<u8>, fixed: inout MutSlice<u8>, solution: ino
     if size > MAX_SIZE {
         return 0u64;
     }
-    let mut state: u64 = puzzle_seed(number, size, level);
-    if !fill_grid(solution, fixed, starts, rows, cols, boxes, size, bn, state) {
+    let mut rng: random::Pcg64 = puzzle_generator(number, size, level);
+    if !fill_grid(solution, fixed, starts, rows, cols, boxes, size, bn, rng) {
         return 0u64;
     }
     for i in 0..(size * size) {
@@ -528,7 +492,7 @@ fn generate(puzzle: inout MutSlice<u8>, fixed: inout MutSlice<u8>, solution: ino
         fixed[i] = 1u8;
     }
     return dig(puzzle, fixed, order, sg, sfixed, sstarts, rows, cols, boxes, size, bn,
-               givens_target(size, level), state);
+               givens_target(size, level), rng);
 }
 
 // How a value is written: `.` for empty, then 1 to 9, then A, B, ... up to the largest
@@ -864,12 +828,19 @@ fn test_generated_9x9_puzzles_are_sound() -> u64 effect(pure) {
         let boxes: MutSlice<u32> = mem.alloc_slice::<u32>(9u64);
 
         // Nine puzzles, three per level. Seventeen values is the least any 9x9 puzzle needs.
+        // An easy or a medium puzzle keeps exactly its target; a hard one keeps its target,
+        // or more where no further value can go without a second solution appearing, since
+        // the digging tries every cell once (puzzles 3 and 6 of a wider run keep 28 and 29).
         for level in 1..4u64 {
+            let mut most: u64 = givens_target(9u64, level);
+            if level == HARD {
+                most = 32u64;
+            }
             for number in 1..4u64 {
                 let kept: u64 = generate(puzzle, fixed, solution, order, sg, sfixed, starts, sstarts,
                                          rows, cols, boxes, 9u64, 3u64, level, number);
                 let bad: u64 = check_puzzle(puzzle, fixed, solution, starts, rows, cols, boxes,
-                                            9u64, 3u64, kept, 17u64, givens_target(9u64, level));
+                                            9u64, 3u64, kept, 17u64, most);
                 if bad != 0u64 { return level * 1000u64 +% number * 10u64 +% bad; }
             }
         }
@@ -916,12 +887,5 @@ fn test_glyphs_and_targets() -> u64 effect(pure) {
     if givens_target(4u64, EASY) != 8u64 || givens_target(4u64, MEDIUM) != 6u64 || givens_target(4u64, HARD) != 4u64 { return 7u64; }
     if givens_target(9u64, EASY) != 45u64 || givens_target(9u64, MEDIUM) != 36u64 || givens_target(9u64, HARD) != 27u64 { return 8u64; }
     if givens_target(16u64, EASY) != 150u64 || givens_target(16u64, MEDIUM) != 130u64 || givens_target(16u64, HARD) != 115u64 { return 9u64; }
-    // Reference values of splitmix64 from state 0.
-    let mut s: u64 = 0u64;
-    if splitmix64(s) != 0xE220A8397B1DCDAFu64 { return 10u64; }
-    if splitmix64(s) != 0x6E789E6AA1B965F4u64 { return 11u64; }
-    for k in 1..20u64 {
-        if random_below(k, s) >= k { return 12u64; }
-    }
     return 0u64;
 }

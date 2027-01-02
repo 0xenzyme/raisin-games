@@ -5,18 +5,20 @@
 //   scripts/play.sh /tmp/sokoban [progress-file]
 //
 // With a progress-file argument, the best move count of each solved level is kept
-// there, eight bytes per level.
+// there as JSON, {"best": [moves of level 1, moves of level 2, ...]}.
 module raisin_sokoban;
 
 import stdlib::os;
 import stdlib::buf;
 import ./sokoban_core as core;
 import ../common/term as term;
+import ../common/jsondoc as jdoc;
 
 // Grids sized for the bundled levels, and the room a progress file may use.
 const GRID_CELLS: u64 = 768u64;
 const LEVEL_CAP: u64 = 64u64;
-const FILE_BYTES: u64 = LEVEL_CAP *% 8u64;
+// The progress file as text: 64 numbers of at most 20 digits, and the names.
+const FILE_BYTES: u64 = 4096u64;
 
 @verify(checked)
 fn dir_for(key: u64, d: inout core::Dir) -> bool effect(pure) {
@@ -27,46 +29,84 @@ fn dir_for(key: u64, d: inout core::Dir) -> bool effect(pure) {
     return false;
 }
 
-// Best move count per level, 0 for a level that was not solved yet.
+// Best move count per level, 0 for a level that was not solved yet, from the
+// "best" array of the progress file. Returns how many bytes of the file were
+// read into `file`, 0 when there is nothing to keep: no file, one that fills
+// the whole buffer (so it was cut off, and is not ours), or one that is not a
+// JSON object with such an array. A progress file of an earlier version, raw
+// little-endian numbers, is one of those: every level starts unsolved.
 @verify(checked)
-fn load_progress(path: Slice<u8>, file: MutSlice<u8>, best: inout MutSlice<u64>, levels: u64) -> void effect(io)
-    requires(file.len >= FILE_BYTES)
-    requires(best.len >= LEVEL_CAP)
+fn load_progress(path: Slice<u8>, file: MutSlice<u8>, best: inout MutSlice<u64>, levels: u64) -> u64 effect(io)
 {
-    for i in 0..LEVEL_CAP {
+    let mut n_levels: u64 = levels;
+    if n_levels > best.len {
+        n_levels = best.len;
+    }
+    for i in 0..n_levels {
         best[i] = 0u64;
     }
+    if file.len < 1u64 {
+        return 0u64;
+    }
     let n: i64 = os::read_file(path, file);
-    if n <= 0i64 {
-        return;
+    if n <= 0i64 || n >= (file.len as i64) {
+        return 0u64;
     }
-    // A file from an older or newer level set is read as far as it goes.
-    let mut entries: u64 = (n as u64) / 8u64;
-    if entries > LEVEL_CAP {
-        entries = LEVEL_CAP;
+    let len: u64 = n as u64;
+    let root: u64 = jdoc::document(file, len);
+    if root == len {
+        return 0u64;
     }
-    let mut usable: u64 = levels;
-    if usable > entries {
-        usable = entries;
+    if !jdoc::is_object(file, len, root) {
+        return 0u64;
     }
-    for i in 0..usable {
-        best[i] = mem::load_u64_le(file, i *% 8u64);
+    let arr: u64 = jdoc::find_member(file, len, root, "best");
+    if arr == root {
+        return 0u64;
     }
+    if !jdoc::is_array(file, len, arr) {
+        return 0u64;
+    }
+    // A file from an older or newer level set is read as far as `best` goes.
+    let _got: u64 = jdoc::array_numbers(file, len, arr, best);
+    return len;
 }
 
+// The progress file written anew into `out`: the "best" array, then every other
+// member of the document in `old` as it stood there. Returns the length
+// written, 0 when `out` could not hold it.
 @verify(checked)
-fn save_progress(path: Slice<u8>, file: inout MutSlice<u8>, best: MutSlice<u64>, levels: u64) -> i64 effect(io)
-    requires(file.len >= FILE_BYTES)
-    requires(best.len >= LEVEL_CAP)
+fn write_progress(old: Slice<u8>, old_len: u64, out: inout MutSlice<u8>, best: MutSlice<u64>, levels: u64) -> u64 effect(pure)
 {
-    let mut count: u64 = levels;
-    if count > LEVEL_CAP {
-        count = LEVEL_CAP;
+    let mut n_levels: u64 = levels;
+    if n_levels > best.len {
+        n_levels = best.len;
     }
-    for i in 0..count {
-        mem::store_u64_le(file, i *% 8u64, best[i]);
+    let mut n_old: u64 = old_len;
+    if n_old > old.len {
+        n_old = 0u64;
     }
-    return os::write_file(path, file[0..(count *% 8u64)]);
+    // The file is written the way `stdlib::json` writes: a comma with nothing
+    // around it.
+    let mut at: u64 = jdoc::put_text(out, 0u64, "{\"best\":[");
+    let mut i: u64 = 0u64;
+    while i < n_levels {
+        if i > 0u64 {
+            at = jdoc::put_text(out, at, ",");
+        }
+        at = jdoc::put_u64(out, at, best[i]);
+        i = i +% 1u64;
+    }
+    at = jdoc::put_byte(out, at, b']');
+    let root: u64 = jdoc::document(old, n_old);
+    if root != n_old && jdoc::is_object(old, n_old, root) {
+        at = jdoc::copy_members_except(out, at, old, n_old, root, "best", true);
+    }
+    at = jdoc::put_byte(out, at, b'}');
+    if at >= out.len {
+        return 0u64;
+    }
+    return at;
 }
 
 @verify(checked)
@@ -169,6 +209,40 @@ fn test_dir_for_keys() -> u64 effect(pure) {
     return 0u64;
 }
 
+// The progress file as text: the array alone when there was no file, and with
+// what else the file had kept after it; read back with the JSON reader.
+@test
+fn test_progress_file_text() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(128u64);
+        let best: MutSlice<u64> = mem.alloc_slice::<u64>(8u64);
+        let got: MutSlice<u64> = mem.alloc_slice::<u64>(8u64);
+        best[0] = 1u64;
+        best[1] = 4u64;
+        best[2] = 0u64;
+        let n: u64 = write_progress("", 0u64, out, best, 3u64);
+        let want: Slice<u8> = "{\"best\":[1,4,0]}";
+        if n != want.len { return 1u64; }
+        if !jdoc::text_is(out, n, 0u64, n, want) { return 2u64; }
+        // A file with a member this version does not know keeps it.
+        let old: Slice<u8> = "{\"best\": [9], \"note\": \"x\"}";
+        let n2: u64 = write_progress(old, old.len, out, best, 3u64);
+        let want2: Slice<u8> = "{\"best\":[1,4,0],\"note\":\"x\"}";
+        if n2 != want2.len { return 3u64; }
+        if !jdoc::text_is(out, n2, 0u64, n2, want2) { return 4u64; }
+        let root: u64 = jdoc::document(out, n2);
+        if root == n2 { return 5u64; }
+        let arr: u64 = jdoc::find_member(out, n2, root, "best");
+        if arr == root { return 6u64; }
+        if jdoc::array_numbers(out, n2, arr, got) != 3u64 { return 7u64; }
+        if got[0] != 1u64 || got[1] != 4u64 || got[2] != 0u64 { return 8u64; }
+        // A progress file of an earlier version: raw little-endian numbers, not JSON.
+        let raw: Slice<u8> = "\x01\x00\x00\x00\x00\x00\x00\x00";
+        if jdoc::document(raw, raw.len) != raw.len { return 9u64; }
+    }
+    return 0u64;
+}
+
 @verify(checked)
 fn main() -> u64 effect(io) {
     arena mem(65536u64) {
@@ -177,7 +251,10 @@ fn main() -> u64 effect(io) {
             let goals: MutSlice<u8> = mem.alloc_slice::<u8>(GRID_CELLS);
             let boxes: MutSlice<u8> = mem.alloc_slice::<u8>(GRID_CELLS);
             let best: MutSlice<u64> = mem.alloc_slice::<u64>(LEVEL_CAP);
+            // The progress file as it was read, and as it is written out.
             let file: MutSlice<u8> = mem.alloc_slice::<u8>(FILE_BYTES);
+            let written: MutSlice<u8> = mem.alloc_slice::<u8>(FILE_BYTES);
+            let mut file_len: u64 = 0u64;
             let fbuf: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
             let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
             let frame: MutSlice<u8> = mem.alloc_slice::<u8>(8192u64);
@@ -192,7 +269,7 @@ fn main() -> u64 effect(io) {
             // The progress file is only read and written when a path was given.
             let has_file: bool = path_len > 0i64;
             if has_file {
-                load_progress(fbuf[0..(path_len as u64)], file, best, count);
+                file_len = load_progress(fbuf[0..(path_len as u64)], file, best, count);
             }
 
             if term::raw_mode(true) != 0i64 {
@@ -251,7 +328,17 @@ fn main() -> u64 effect(io) {
                             if best[current] == 0u64 || lvl.move_count() < best[current] {
                                 best[current] = lvl.move_count();
                                 if has_file {
-                                    let _saved: i64 = save_progress(fbuf[0..(path_len as u64)], file, best, count);
+                                    let n: u64 = write_progress(file, file_len, written, best, count);
+                                    if n > 0u64 {
+                                        let _saved: i64 = os::write_file(fbuf[0..(path_len as u64)], written[0..n]);
+                                        // What was written is what the next save keeps the rest of.
+                                        let mut k: u64 = 0u64;
+                                        while k < n {
+                                            file[k] = written[k];
+                                            k = k +% 1u64;
+                                        }
+                                        file_len = n;
+                                    }
                                 }
                             }
                         }

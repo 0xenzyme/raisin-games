@@ -1,5 +1,10 @@
 // Snake logic: 20x12 grid, body as parallel x/y arrays, food spawn, step + grow.
+// Pure: no rendering, no input, no clock. The one random choice, where the food
+// goes, is the caller's generator (`common/rng`, which is `stdlib::random`).
 module snake_core;
+
+import stdlib::random;
+import ../common/rng as dice;
 
 const SN_COLS: u64 = 20u64;
 const SN_ROWS: u64 = 12u64;
@@ -8,10 +13,6 @@ const DIR_LEFT: u64 = 1u64;
 const DIR_RIGHT: u64 = 2u64;
 const DIR_UP: u64 = 3u64;
 const DIR_DOWN: u64 = 4u64;
-
-fn lcg(seed: u64) -> u64 effect(pure) {
-    return seed *% 6364136223846793005u64 +% 1442695040888963407u64;
-}
 
 fn opposite(dir: u64) -> u64 effect(pure) {
     if dir == DIR_LEFT { return DIR_RIGHT; }
@@ -31,25 +32,34 @@ fn occupies(xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64, x: u64, y: u64) -> boo
     return false;
 }
 
+// The food goes on a free cell, each as likely: the generator picks a number
+// below the count of free cells, and the food goes on the cell at that place
+// among the free ones, in the order of the cells. A field with no free cell gets
+// the food on (0, 0), which cannot be eaten anyway. Advances `rng`.
 @verify(checked)
-fn place_food(xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64, seed: u64,
-              food: inout MutSlice<u8>) -> u64 effect(pure) {
-    let mut s: u64 = seed;
-    let mut tries: u64 = 0u64;
-    while tries < 400u64 {
-        s = lcg(s);
-        let x: u64 = (s >> 33u64) % SN_COLS;
-        let y: u64 = (s >> 41u64) % SN_ROWS;
-        if !occupies(xs, ys, len, x, y) {
-            food[0] = x as u8;
-            food[1] = y as u8;
-            return s;
+fn place_food(xs: MutSlice<u8>, ys: MutSlice<u8>, len: u64, rng: inout random::Pcg64,
+              food: inout MutSlice<u8>) -> void effect(pure) {
+    if len >= SN_CELLS {
+        food[0] = 0u8;
+        food[1] = 0u8;
+        return;
+    }
+    let mut pick: u64 = dice::below(rng, SN_CELLS - len);
+    for y in 0..SN_ROWS {
+        for x in 0..SN_COLS {
+            if occupies(xs, ys, len, x, y) {
+                continue;
+            }
+            if pick == 0u64 {
+                food[0] = x as u8;
+                food[1] = y as u8;
+                return;
+            }
+            pick = pick -% 1u64;
         }
-        tries = tries +% 1u64;
     }
     food[0] = 0u8;
     food[1] = 0u8;
-    return s;
 }
 
 @verify(checked)
@@ -89,6 +99,57 @@ fn step(xs: inout MutSlice<u8>, ys: inout MutSlice<u8>, len: u64, dir: u64,
     xs[0] = nx as u8;
     ys[0] = ny as u8;
     return new_len;
+}
+
+// The food never lands on the snake, stays on the field, and over enough draws
+// every free cell gets it.
+@test
+fn test_the_food_lands_on_every_free_cell_and_never_on_the_snake() -> u64 effect(pure) {
+    arena mem(2048u64) {
+        let xs: MutSlice<u8> = mem.alloc_slice::<u8>(SN_CELLS);
+        let ys: MutSlice<u8> = mem.alloc_slice::<u8>(SN_CELLS);
+        let food: MutSlice<u8> = mem.alloc_slice::<u8>(2u64);
+        let seen: MutSlice<u8> = mem.alloc_slice::<u8>(SN_CELLS);
+        for i in 0..SN_CELLS {
+            seen[i] = 0u8;
+        }
+        // A snake of four cells along the top row.
+        xs[0] = 3u8; ys[0] = 0u8;
+        xs[1] = 2u8; ys[1] = 0u8;
+        xs[2] = 1u8; ys[2] = 0u8;
+        xs[3] = 0u8; ys[3] = 0u8;
+        let mut rng: random::Pcg64 = dice::seeded(2024u64);
+        let mut misses: u64 = 0u64;
+        for _k in 0..4000u64 {
+            place_food(xs, ys, 4u64, rng, food);
+            let x: u64 = food[0] as u64;
+            let y: u64 = food[1] as u64;
+            if x >= SN_COLS || y >= SN_ROWS { return 1u64; }
+            if occupies(xs, ys, 4u64, x, y) { return 2u64; }
+            let cell: u64 = y * SN_COLS + x;
+            if seen[cell] == 0u8 {
+                seen[cell] = 1u8;
+                misses = misses +% 1u64;
+            }
+        }
+        if misses != SN_CELLS - 4u64 { return 3u64; }
+        // A full field: the food goes to (0, 0) and nothing is read past the snake.
+        for i in 0..SN_CELLS {
+            xs[i] = (i % SN_COLS) as u8;
+            ys[i] = (i / SN_COLS) as u8;
+        }
+        place_food(xs, ys, SN_CELLS, rng, food);
+        if food[0] != 0u8 || food[1] != 0u8 { return 4u64; }
+        // The same seed puts the food in the same places.
+        let mut again: random::Pcg64 = dice::seeded(2024u64);
+        let mut first: random::Pcg64 = dice::seeded(2024u64);
+        for _k in 0..50u64 {
+            place_food(xs, ys, 4u64, again, food);
+            place_food(xs, ys, 4u64, first, seen);
+            if food[0] != seen[0] || food[1] != seen[1] { return 5u64; }
+        }
+    }
+    return 0u64;
 }
 
 @test

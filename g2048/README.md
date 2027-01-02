@@ -9,7 +9,7 @@
 | `g2048_core.rsn` | 滑动合并、落子、胜负 |
 | `g2048.rsn` | 渲染和可玩主循环 |
 
-共享终端读写在 [`../common/term.rsn`](../common/term.rsn)。
+共享终端读写在 [`../common/term.rsn`](../common/term.rsn)，随机数在 [`../common/rng.rsn`](../common/rng.rsn)：`stdlib::random` 的 PCG64，种子取自 `os::getrandom`。新块落在空格里，每一格概率相同，十分之一是 4。
 
 ## 构建
 
@@ -39,4 +39,4 @@ WASD 或方向键滑动。R 重开，Q 或 Esc 退出。合成 2048 后可以继
 $RAISIN test g2048/g2048.rsn
 ```
 
-退出码非零即有测试失败。
+退出码非零即有测试失败。测试里有固定种子的 2000 次落子：16 格都被选中过，4 出现在 100 到 300 次之间。

@@ -6,7 +6,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `tetris_core.rsn` | 形状、碰撞、锁定消行、LCG |
+| `tetris_core.rsn` | 形状、碰撞、锁定消行 |
 | `tetris.rsn` | 渲染、可玩主循环、自动演示 |
 
 共享终端读写在 [`../common/term.rsn`](../common/term.rsn)。
@@ -50,3 +50,5 @@ $RAISIN test tetris/tetris.rsn
 ```
 
 退出码非零即有测试失败。
+
+块的种类来自 [`../common/rng.rsn`](../common/rng.rsn)（`stdlib::random` 的 PCG64），七种等概率、互不相关，没有 7-bag；演示模式另外用它决定每块的转法、横向落点和每步的移动，生成器种子固定，所以每次演示都一样。

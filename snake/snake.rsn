@@ -8,7 +8,9 @@ module raisin_snake;
 
 import stdlib::os;
 import stdlib::str;
+import stdlib::random;
 import ./snake_core as core;
+import ../common/rng as dice;
 import ../common/term as term;
 
 @verify(checked)
@@ -102,7 +104,7 @@ fn main() -> u64 effect(io) {
         if tick_ms == 0u64 {
             tick_ms = 1u64;
         }
-        let mut seed: u64 = term::random_seed(rnd);
+        let mut gen: random::Pcg64 = dice::seeded(term::random_seed(rnd));
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
 
         let mut quit: bool = false;
@@ -111,7 +113,7 @@ fn main() -> u64 effect(io) {
             let mut len: u64 = 3u64;
             let mut dir: u64 = core::DIR_RIGHT;
             let mut pending: u64 = dir;
-            seed = core::place_food(xs, ys, len, seed, food);
+            core::place_food(xs, ys, len, gen, food);
             let mut score: u64 = 0u64;
             let mut dead: bool = false;
             let mut paused: bool = false;
@@ -156,7 +158,7 @@ fn main() -> u64 effect(io) {
                 } else {
                     if len > grown_before {
                         score = score +% 10u64;
-                        seed = core::place_food(xs, ys, len, seed, food);
+                        core::place_food(xs, ys, len, gen, food);
                     }
                 }
             }

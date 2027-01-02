@@ -9,8 +9,10 @@ module raisin_tetris;
 
 import stdlib::os;
 import stdlib::str;
+import stdlib::random;
 import ./tetris_core as core;
 import ../common/term as term;
+import ../common/rng as dice;
 
 const T_COLS: u64 = 10u64;
 const T_ROWS: u64 = 20u64;
@@ -209,7 +211,7 @@ fn main() -> u64 effect(io) {
     let mut demo: bool = false;
     let mut max_pieces: u64 = 10u64;
     let mut tick_ms: u64 = 400u64;
-    let mut seed: u64 = 0x9E3779B97F4A7C15u64;
+    let mut gen: random::Pcg64 = dice::seeded(0x9E3779B97F4A7C15u64);
     let mut score: u64 = 0u64;
     let mut lines_done: u64 = 0u64;
     let mut pieces: u64 = 0u64;
@@ -242,9 +244,10 @@ fn main() -> u64 effect(io) {
             let _e: i64 = os::stderr_write("tetris: needs a terminal on stdin, e.g. scripts/play.sh /tmp/tetris\n");
             return 2u64;
         }
-        // The demo keeps a fixed seed so a run can be reproduced; a real game does not.
+        // The demo keeps its fixed generator so a run can be reproduced; a real game
+        // takes a fresh one.
         if !demo {
-            seed = term::random_seed(rnd);
+            gen = dice::seeded(term::random_seed(rnd));
         }
 
         let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
@@ -259,8 +262,7 @@ fn main() -> u64 effect(io) {
             lines_done = 0u64;
             pieces = 0u64;
 
-            seed = core::lcg(seed);
-            let mut next_kind: u64 = (seed >> 33u64) % 7u64;
+            let mut next_kind: u64 = dice::below(gen, 7u64);
             let mut game_over: bool = false;
 
             while !game_over && !quit {
@@ -269,14 +271,13 @@ fn main() -> u64 effect(io) {
                     break;
                 }
                 let kind: u64 = next_kind;
-                seed = core::lcg(seed);
-                next_kind = (seed >> 33u64) % 7u64;
+                next_kind = dice::below(gen, 7u64);
                 let mut rot: u64 = 0u64;
                 let mut cx: i64 = 3i64;
                 let mut cy: i64 = 0i64;
                 if demo {
-                    rot = (seed >> 45u64) % 4u64;
-                    let off: i64 = (((seed >> 50u64) % 7u64) as i64) - 3i64;
+                    rot = dice::below(gen, 4u64);
+                    let off: i64 = (dice::below(gen, 7u64) as i64) - 3i64;
                     cx = 3i64 + off;
                 }
                 if !spawn_ok(board, kind) {
@@ -357,8 +358,7 @@ fn main() -> u64 effect(io) {
                     }
 
                     if demo {
-                        seed = core::lcg(seed);
-                        let mv: u64 = (seed >> 40u64) % 12u64;
+                        let mv: u64 = dice::below(gen, 12u64);
                         if mv < 3u64 {
                             if !core::collides(board, kind, rot, cx - 1i64, cy) {
                                 cx = cx - 1i64;

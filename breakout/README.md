@@ -65,14 +65,15 @@ breakout sim: level 1  frames 600  score 50  bricks left 16  lost 0  lives 3  ba
 - **砖块碰撞**：48 块砖的 `x0 x1 y0 y1` 各在一个 `f32` 切片里，一次读 8 块。每条 lane 算球沿 x、y 各插进砖多深（`fast_min`、`fast_max`、减法），取较小者；`hmax` 得到这 8 块里最深的一个，大于 0 才进窄相：从存下来的 8 个深度里挑最深的，把球推出去、按进入的那一面反弹。打碎的砖把 `y0` 挪到 1000，就再也不会碰到。
 - **火花**：256 个粒子，位置、速度、寿命各一个切片，每帧 `fma` 更新位置、加重力、减寿命，32 个向量块。
 - **分数弹窗**：`Table<Popup>`，`rise_popups` 是普通的结构体字段循环，标了 `@fast_math`，O3 下编译器按列向量化。
+- **随机**：发球的五个方向、火花的速度和寿命来自 [`../common/rng.rsn`](../common/rng.rsn)（`stdlib::random` 的 PCG64，`dice::below` 抽方向，`dice::unit` 给 `[0, 1)` 的小数）；`sim` 和测试用固定种子，玩的时候种子取自 `os::getrandom`。
 
-向量比较（`v8f32` 的 `<`）前端接受，但 x86 后端只给 64 字节向量降级，`v8f32` 的比较在任何 `--cpu` 下都是 `F17`，`raisin test` 的 codegen 检查也过不了。所以碰撞用 `fast_min`/`fast_max` 算深度、用 `hmax` 归约，不用 lane 掩码。
+碰撞要的是每条 lane 的深度而不是 lane 掩码，所以用 `fast_min`/`fast_max` 算深度、用 `hmax` 归约。
 
 strict 模式下的几处写法：
 
 - `simd::load` 的越界证明靠契约 `len >= n + 8` 配 `for i in 0..n step 8`，所以切片要比实际元素多 8 个（砖 48 块分配 56，粒子 256 个分配 264）。
 - 浮点转格子下标都经过 `cell_of(x, n)`，它带 `ensures(result < n)`：`x as u64` 本身没有可用的区间（见 [ISSUES.md](../docs/ISSUES.md)）。
-- 偏移下标 `x0[i + k]` 证不出来（#29），窄相函数接的是这一块的子切片，长度条件一条一条写。
+- 窄相 `hit_brick` 接整块切片和偏移 `i`，契约写 `requires(x0.len >= i + 8u64)`，`x0[i + b]` 直接可证。
 
 ## 测试
 

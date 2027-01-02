@@ -3,6 +3,11 @@
 // Pure: no rendering, no input, no clock.
 module wordguess_core;
 
+import stdlib::crypto_sha256;
+import stdlib::random;
+import ../common/jsondoc as jdoc;
+import ../common/rng as dice;
+
 const WORD_LEN: u64 = 5u64;
 const TRIES: u64 = 6u64;
 // Letters of all the rows of one game, one row after the other.
@@ -850,21 +855,14 @@ fn letter_state(guesses: Slice<u8>, marks: Slice<u8>, rows: u64, c: u8) -> u8 ef
     return best;
 }
 
-// splitmix64: the reference outputs from state 0 are asserted in the tests below.
-fn splitmix64(state: inout u64) -> u64 effect(pure) {
-    state = state +% 0x9E3779B97F4A7C15u64;
-    let mut z: u64 = state;
-    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
-    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
-    return z ^ (z >> 31u64);
-}
-
-// A random position in a list of `count` words. Advances `state`.
-fn random_index(count: u64, state: inout u64) -> u64 effect(pure)
+// A position in a list of `count` words from SplitMix64: the day's word is
+// chosen this way (below), so this stays as it is from one version to the next.
+// Advances `mix`.
+fn mixed_index(count: u64, mix: inout random::SplitMix64) -> u64 effect(pure)
     requires(count > 0u64)
     ensures(result < count)
 {
-    let r: u64 = splitmix64(state);
+    let r: u64 = random::splitmix64_next(mix);
     return r % count;
 }
 
@@ -877,13 +875,13 @@ fn puzzle_index(count: u64, puzzle: u64) -> u64 effect(pure)
     return (puzzle -% 1u64) % count;
 }
 
-// A puzzle number for a random round: somewhere in [1, count]. Advances `state`.
-fn random_puzzle(count: u64, state: inout u64) -> u64 effect(pure)
+// A puzzle number for a random round: somewhere in [1, count]. Advances `rng`.
+fn random_puzzle(count: u64, rng: inout random::Pcg64) -> u64 effect(pure)
     requires(count > 0u64)
     ensures(result > 0u64)
     ensures(result <= count)
 {
-    return random_index(count, state) + 1u64;
+    return dice::below(rng, count) + 1u64;
 }
 
 fn copy_row(src: Slice<u8>, dst: inout MutSlice<u8>, row: u64) -> void effect(pure)
@@ -894,6 +892,577 @@ fn copy_row(src: Slice<u8>, dst: inout MutSlice<u8>, row: u64) -> void effect(pu
     for i in 0..WORD_LEN {
         dst[row * WORD_LEN + i] = src[i];
     }
+}
+
+// ========================================================================= //
+// The daily challenge: one puzzle per day, and a result code the game can check.
+//   RWD-YYYYMMDD-G-TAG
+// G is the number of guesses for a win, 0 for a loss. TAG is the first six bytes
+// of HMAC-SHA256 under the day's answer as the key, over the text before the tag. The
+// game can check a code because it can work out the day's answer again; a code that
+// was changed, or made for another day, does not check.
+// ========================================================================= //
+
+// Days since 1970-01-01: the first and the last date a code may name.
+const DAY_MIN: u64 = 10957u64;
+const DAY_MAX: u64 = 2932896u64;
+
+const CODE_PREFIX: Slice<u8> = "RWD-";
+// The bytes of the code before the tag, and of the tag.
+const CODE_HEAD: u64 = 15u64;
+const TAG_BYTES: u64 = 6u64;
+const CODE_LEN: u64 = 27u64;
+
+// What checking a code came to.
+const CHECK_OK: u64 = 0u64;
+const CHECK_MALFORMED: u64 = 1u64;
+const CHECK_WRONG: u64 = 2u64;
+const CHECK_NO_WORD: u64 = 3u64;
+
+const NONE: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// A calendar date.
+struct Date {
+    y: u64,
+    m: u64,
+    d: u64,
+}
+
+// What a code claims: the day, and the guesses.
+struct Claim {
+    day: u64,
+    guesses: u64,
+}
+
+// Whether `y` is a leap year.
+fn leap_year(y: u64) -> bool effect(pure)
+    requires(y >= 1u64)
+{
+    if y % 4u64 != 0u64 {
+        return false;
+    }
+    if y % 100u64 != 0u64 {
+        return true;
+    }
+    return y % 400u64 == 0u64;
+}
+
+// The days of month `m` of year `y`.
+fn days_in_month(y: u64, m: u64) -> u64 effect(pure)
+    requires(y >= 1u64)
+    requires(m >= 1u64)
+    requires(m <= 12u64)
+    ensures(result >= 28u64)
+    ensures(result <= 31u64)
+{
+    if m == 2u64 {
+        if leap_year(y) {
+            return 29u64;
+        }
+        return 28u64;
+    }
+    if m == 4u64 || m == 6u64 || m == 9u64 || m == 11u64 {
+        return 30u64;
+    }
+    return 31u64;
+}
+
+// Days since 1970-01-01 of a date (Howard Hinnant's `days_from_civil`). The day is
+// not checked against the month's length here; `date_day` does that.
+fn days_from_civil(y: u64, m: u64, d: u64) -> u64 effect(pure)
+    requires(y >= 1970u64)
+    requires(m >= 1u64)
+    requires(m <= 12u64)
+    requires(d >= 1u64)
+    requires(d <= 31u64)
+{
+    // The year is counted from March, so that February's extra day comes last.
+    let mut yy: u64 = y;
+    if m <= 2u64 {
+        yy = y -% 1u64;
+    }
+    let era: u64 = yy / 400u64;
+    let yoe: u64 = yy -% (era *% 400u64);
+    let mut mm: u64 = m -% 3u64;
+    if m <= 2u64 {
+        mm = m +% 9u64;
+    }
+    let doy: u64 = (153u64 *% mm +% 2u64) / 5u64 +% d -% 1u64;
+    let doe: u64 = yoe *% 365u64 +% yoe / 4u64 -% yoe / 100u64 +% doy;
+    return era *% 146097u64 +% doe -% 719468u64;
+}
+
+// The date of day `z` since 1970-01-01, for `z` up to 9999-12-31.
+fn civil_from_days(z: u64) -> Date effect(pure) {
+    let z2: u64 = z +% 719468u64;
+    let era: u64 = z2 / 146097u64;
+    let doe: u64 = z2 -% (era *% 146097u64);
+    let yoe: u64 = (doe -% doe / 1460u64 +% doe / 36524u64 -% doe / 146096u64) / 365u64;
+    let y: u64 = yoe +% era *% 400u64;
+    let doy: u64 = doe -% (365u64 *% yoe +% yoe / 4u64 -% yoe / 100u64);
+    let mp: u64 = (5u64 *% doy +% 2u64) / 153u64;
+    let d: u64 = doy -% (153u64 *% mp +% 2u64) / 5u64 +% 1u64;
+    let mut m: u64 = mp -% 9u64;
+    if mp < 10u64 {
+        m = mp +% 3u64;
+    }
+    let mut yy: u64 = y;
+    if m <= 2u64 {
+        yy = y +% 1u64;
+    }
+    return Date { y: yy, m: m, d: d };
+}
+
+// The day of a date, NONE when there is no such date between 2000-01-01 and 9999-12-31.
+fn date_day(y: u64, m: u64, d: u64) -> u64 effect(pure) {
+    if y < 2000u64 || y > 9999u64 {
+        return NONE;
+    }
+    if m < 1u64 || m > 12u64 {
+        return NONE;
+    }
+    if d < 1u64 {
+        return NONE;
+    }
+    if d > days_in_month(y, m) {
+        return NONE;
+    }
+    return days_from_civil(y, m, d);
+}
+
+// The day of "YYYY-MM-DD", NONE when it is not a date of 2000..9999.
+fn parse_date(text: Slice<u8>) -> u64 effect(pure) {
+    if text.len != 10u64 {
+        return NONE;
+    }
+    if text[4] != b'-' || text[7] != b'-' {
+        return NONE;
+    }
+    if !digits_at(text, 0u64, 4u64) {
+        return NONE;
+    }
+    if !digits_at(text, 5u64, 7u64) {
+        return NONE;
+    }
+    if !digits_at(text, 8u64, 10u64) {
+        return NONE;
+    }
+    return date_day(number_at(text, 0u64, 4u64), number_at(text, 5u64, 7u64), number_at(text, 8u64, 10u64));
+}
+
+// Whether `text[at..end]` is all digits.
+fn digits_at(text: Slice<u8>, at: u64, end: u64) -> bool effect(pure)
+    requires(at <= end)
+    requires(end <= text.len)
+{
+    for k in at..end {
+        if text[k] < b'0' {
+            return false;
+        }
+        if text[k] > b'9' {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The number spelled by the digits `text[at..end]`, when they are digits.
+fn number_at(text: Slice<u8>, at: u64, end: u64) -> u64 effect(pure)
+    requires(at <= end)
+    requires(end <= text.len)
+{
+    let mut v: u64 = 0u64;
+    for k in at..end {
+        v = v *% 10u64 +% ((text[k] -% b'0') as u64);
+    }
+    return v;
+}
+
+// One digit of `v` (0..9) as a byte.
+fn digit_byte(v: u64) -> u8 effect(pure)
+    requires(v <= 9u64)
+{
+    return (b'0' as u64 +% v) as u8;
+}
+
+// Two digits of `v`, taken mod 100, at the start of `buf`.
+fn put_digits2(buf: inout MutSlice<u8>, v: u64) -> void effect(pure)
+    requires(buf.len >= 2u64)
+{
+    buf[0] = digit_byte((v / 10u64) % 10u64);
+    buf[1] = digit_byte(v % 10u64);
+}
+
+// The day as YYYYMMDD at the start of `buf`: 8 bytes.
+fn put_day8(buf: inout MutSlice<u8>, day: u64) -> void effect(pure)
+    requires(buf.len >= 8u64)
+    requires(day <= DAY_MAX)
+{
+    let date: Date = civil_from_days(day);
+    put_digits2(buf, date.y / 100u64);
+    put_digits2(buf[2..], date.y % 100u64);
+    put_digits2(buf[4..], date.m);
+    put_digits2(buf[6..], date.d);
+}
+
+// The day as YYYY-MM-DD at the start of `buf`: 10 bytes.
+fn put_date(buf: inout MutSlice<u8>, day: u64) -> void effect(pure)
+    requires(buf.len >= 10u64)
+    requires(day <= DAY_MAX)
+{
+    let date: Date = civil_from_days(day);
+    put_digits2(buf, date.y / 100u64);
+    put_digits2(buf[2..], date.y % 100u64);
+    buf[4] = b'-';
+    put_digits2(buf[5..], date.m);
+    buf[7] = b'-';
+    put_digits2(buf[8..], date.d);
+}
+
+// The code without its tag, `RWD-YYYYMMDD-G`, at the start of `buf`: CODE_HEAD bytes.
+fn put_code_head(buf: inout MutSlice<u8>, day: u64, guesses: u64) -> void effect(pure)
+    requires(buf.len >= CODE_HEAD)
+    requires(day <= DAY_MAX)
+    requires(guesses <= 6u64)
+{
+    for i in 0..4u64 {
+        buf[i] = CODE_PREFIX[i];
+    }
+    put_day8(buf[4..], day);
+    buf[12] = b'-';
+    buf[13] = digit_byte(guesses);
+    buf[14] = b'-';
+}
+
+// The day's puzzle number in a list of `count` words: the day mixed like a seed, so
+// the same word every time, and a different one most days.
+fn daily_number(count: u64, day: u64) -> u64 effect(pure)
+    requires(count > 0u64)
+    requires(day <= DAY_MAX)
+    ensures(result > 0u64)
+    ensures(result <= count)
+{
+    let mut mix: random::SplitMix64 = random::splitmix64_seed((day +% 0x6A09E667F3BCC909u64) *% 0x9E3779B97F4A7C15u64);
+    return mixed_index(count, mix) + 1u64;
+}
+
+// The day's word. An empty slice when `list` has no word.
+fn daily_word(list: Slice<u8>, day: u64) -> Slice<u8> effect(pure)
+    requires(day <= DAY_MAX)
+{
+    let count: u64 = word_count(list);
+    if count == 0u64 {
+        return list[0..0];
+    }
+    let number: u64 = daily_number(count, day);
+    return nth_word(list, puzzle_index(count, number));
+}
+
+// The tag of a result: six bytes of HMAC-SHA256 under `answer`, over the code's head.
+fn daily_tag(answer: Slice<u8>, day: u64, guesses: u64, scratch: inout MutSlice<u8>, out32: inout MutSlice<u8>) -> void effect(pure)
+    requires(answer.len == WORD_LEN)
+    requires(day <= DAY_MAX)
+    requires(guesses <= 6u64)
+    requires(scratch.len >= 16u64)
+    requires(out32.len >= 32u64)
+{
+    put_code_head(scratch, day, guesses);
+    crypto_sha256::hmac_sha256(answer, 0u64, answer.len, scratch, 0u64, CODE_HEAD, out32, 0u64);
+}
+
+// One byte as two hex digits.
+fn hex_hi(b: u8) -> u8 effect(pure) {
+    return hex_digit(((b as u64) >> 4u64) & 15u64);
+}
+
+fn hex_lo(b: u8) -> u8 effect(pure) {
+    return hex_digit((b as u64) & 15u64);
+}
+
+fn hex_digit(v: u64) -> u8 effect(pure)
+    requires(v <= 15u64)
+{
+    if v < 10u64 {
+        return digit_byte(v);
+    }
+    return ((b'a' as u64) +% v -% 10u64) as u8;
+}
+
+// Whether the first twelve bytes of `buf` are small hex digits.
+fn hex_at(buf: Slice<u8>) -> bool effect(pure)
+    requires(buf.len >= TAG_BYTES * 2u64)
+{
+    for i in 0..(TAG_BYTES * 2u64) {
+        if hex_value(buf[i]) > 15u64 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The value of a hex digit, 16 when it is not one.
+fn hex_value(c: u8) -> u64 effect(pure) {
+    if c >= b'0' {
+        if c <= b'9' {
+            return (c -% b'0') as u64;
+        }
+    }
+    if c >= b'a' {
+        if c <= b'f' {
+            return (c -% b'a') as u64 +% 10u64;
+        }
+    }
+    return 16u64;
+}
+
+// The result code, `RWD-YYYYMMDD-G-TAG` with TAG in small hex: CODE_LEN bytes at the
+// start of `out`. Returns the length.
+fn daily_code(answer: Slice<u8>, day: u64, guesses: u64, scratch: inout MutSlice<u8>, out32: inout MutSlice<u8>, out: inout MutSlice<u8>) -> u64 effect(pure)
+    requires(answer.len == WORD_LEN)
+    requires(day <= DAY_MAX)
+    requires(guesses <= 6u64)
+    requires(scratch.len >= 16u64)
+    requires(out32.len >= 32u64)
+    requires(out.len >= CODE_LEN)
+    ensures(result == CODE_LEN)
+{
+    daily_tag(answer, day, guesses, scratch, out32);
+    put_code_head(out, day, guesses);
+    put_tag(out[CODE_HEAD..], out32);
+    return CODE_LEN;
+}
+
+// The tag, six bytes as twelve small hex digits, at the start of `buf`.
+fn put_tag(buf: inout MutSlice<u8>, bytes: Slice<u8>) -> void effect(pure)
+    requires(buf.len >= TAG_BYTES * 2u64)
+    requires(bytes.len >= TAG_BYTES)
+{
+    for i in 0..TAG_BYTES {
+        buf[i * 2u64] = hex_hi(bytes[i]);
+        buf[i * 2u64 + 1u64] = hex_lo(bytes[i]);
+    }
+}
+
+// Whether the twelve bytes at the start of `buf` are the tag of `bytes`.
+fn tag_is(buf: Slice<u8>, bytes: Slice<u8>) -> bool effect(pure)
+    requires(buf.len >= TAG_BYTES * 2u64)
+    requires(bytes.len >= TAG_BYTES)
+{
+    for i in 0..TAG_BYTES {
+        if buf[i * 2u64] != hex_hi(bytes[i]) {
+            return false;
+        }
+        if buf[i * 2u64 + 1u64] != hex_lo(bytes[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether two texts are the same, whatever their lengths.
+fn word_is(a: Slice<u8>, b: Slice<u8>) -> bool effect(pure) {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// What a code claims. `day` is NONE when the text is not a code.
+fn parse_code(text: Slice<u8>) -> Claim effect(pure) {
+    let none: Claim = Claim { day: NONE, guesses: 0u64 };
+    if text.len != CODE_LEN {
+        return none;
+    }
+    for i in 0..4u64 {
+        if text[i] != CODE_PREFIX[i] {
+            return none;
+        }
+    }
+    if text[12] != b'-' || text[14] != b'-' {
+        return none;
+    }
+    if !digits_at(text, 4u64, 12u64) {
+        return none;
+    }
+    if !digits_at(text, 13u64, 14u64) {
+        return none;
+    }
+    if !hex_at(text[CODE_HEAD..]) {
+        return none;
+    }
+    let guesses: u64 = number_at(text, 13u64, 14u64);
+    if guesses > 6u64 {
+        return none;
+    }
+    let day: u64 = date_day(number_at(text, 4u64, 8u64), number_at(text, 8u64, 10u64), number_at(text, 10u64, 12u64));
+    return Claim { day: day, guesses: guesses };
+}
+
+// Checks a code against the day's word in `list`. CHECK_OK when it holds; otherwise
+// why not: not a code, a code that was changed or made for another day, or no list.
+fn check_code(list: Slice<u8>, text: Slice<u8>, scratch: inout MutSlice<u8>, out32: inout MutSlice<u8>) -> u64 effect(pure)
+    requires(scratch.len >= 16u64)
+    requires(out32.len >= 32u64)
+{
+    // Checked again here: what `parse_code` found out about its result does not carry over.
+    if text.len != CODE_LEN {
+        return CHECK_MALFORMED;
+    }
+    let claim: Claim = parse_code(text);
+    if claim.day == NONE {
+        return CHECK_MALFORMED;
+    }
+    if claim.day > DAY_MAX {
+        return CHECK_MALFORMED;
+    }
+    if claim.guesses > 6u64 {
+        return CHECK_MALFORMED;
+    }
+    let answer: Slice<u8> = daily_word(list, claim.day);
+    if answer.len != WORD_LEN {
+        return CHECK_NO_WORD;
+    }
+    disjoint_check(answer, scratch);
+    disjoint_check(answer, out32);
+    daily_tag(answer, claim.day, claim.guesses, scratch, out32);
+    // The code's tag against the one for the day it names, byte by byte.
+    if tag_is(text[CODE_HEAD..], out32) {
+        return CHECK_OK;
+    }
+    return CHECK_WRONG;
+}
+
+// ========================================================================= //
+// The statistics of the daily challenges, and the last one played: the screen
+// keeps them in a JSON file, so that today's challenge is played once.
+// ========================================================================= //
+
+// Games played, games won, the current streak, the longest streak, then how
+// many games were won in 1 to 6 tries.
+const STATS_LEN: u64 = 10u64;
+
+// Records a finished challenge. A loss ends the streak.
+fn record_game(stats: inout MutSlice<u64>, won: bool, tries: u64) -> void effect(pure)
+    requires(stats.len >= STATS_LEN)
+{
+    stats[0] = stats[0] +% 1u64;
+    if won {
+        stats[1] = stats[1] +% 1u64;
+        stats[2] = stats[2] +% 1u64;
+        if stats[2] > stats[3] {
+            stats[3] = stats[2];
+        }
+        if tries >= 1u64 && tries <= TRIES {
+            stats[3u64 + tries] = stats[3u64 + tries] +% 1u64;
+        }
+    } else {
+        stats[2] = 0u64;
+    }
+}
+
+// The number that is the value of the member `text` of the object at `obj`; 0
+// when there is no such member or it is not a number.
+fn member_number(doc: Slice<u8>, len: u64, obj: u64, text: Slice<u8>) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(obj <= len)
+{
+    let at: u64 = jdoc::find_member(doc, len, obj, text);
+    if at == obj || !jdoc::is_number(doc, len, at) {
+        return 0u64;
+    }
+    let end: u64 = jdoc::value_end(doc, len, at);
+    if end < at {
+        return 0u64;
+    }
+    let v: u64 = jdoc::number_at(doc, len, at, end);
+    if v == NONE {
+        return 0u64;
+    }
+    return v;
+}
+
+// The statistics in the document in [0, len) of `doc`, and the day and the
+// tries of the last challenge recorded in it (`last_day` NONE when there is
+// none). False when the document has no "played": the statistics are all 0 then.
+fn read_stats(doc: Slice<u8>, len: u64, stats: inout MutSlice<u64>, last_day: inout u64, last_tries: inout u64, date: MutSlice<u8>) -> bool effect(pure)
+    requires(len <= doc.len)
+    requires(stats.len >= STATS_LEN)
+    requires(date.len >= 10u64)
+{
+    for i in 0..STATS_LEN {
+        stats[i] = 0u64;
+    }
+    last_day = NONE;
+    last_tries = 0u64;
+    let root: u64 = jdoc::document(doc, len);
+    if root == len || !jdoc::is_object(doc, len, root) {
+        return false;
+    }
+    let played_at: u64 = jdoc::find_member(doc, len, root, "played");
+    if played_at == root {
+        return false;
+    }
+    stats[0] = member_number(doc, len, root, "played");
+    stats[1] = member_number(doc, len, root, "won");
+    stats[2] = member_number(doc, len, root, "streak");
+    stats[3] = member_number(doc, len, root, "max");
+    let dist_at: u64 = jdoc::find_member(doc, len, root, "dist");
+    if dist_at != root && jdoc::is_array(doc, len, dist_at) {
+        let _got: u64 = jdoc::array_numbers_at(doc, len, dist_at, stats, 4u64);
+    }
+    let daily_at: u64 = jdoc::find_member(doc, len, root, "daily");
+    if daily_at != root && jdoc::is_string(doc, len, daily_at) {
+        let n: u64 = jdoc::copy_string(doc, len, daily_at, date);
+        if n == 10u64 {
+            let day: u64 = parse_date(date[0..n]);
+            if day != NONE {
+                last_day = day;
+            }
+        }
+    }
+    let tries: u64 = member_number(doc, len, root, "tries");
+    if tries <= TRIES {
+        last_tries = tries;
+    }
+    return true;
+}
+
+// The statistics and the last challenge, `day_text` being its date as
+// YYYY-MM-DD, as a JSON document in `buf`: the length written.
+fn write_stats(buf: MutSlice<u8>, stats: Slice<u64>, day_text: Slice<u8>, tries: u64) -> u64 effect(pure)
+    requires(stats.len >= STATS_LEN)
+    ensures(result <= buf.len)
+{
+    // The file is written the way `stdlib::json` writes: a colon and a comma with
+    // nothing around them.
+    let mut at: u64 = jdoc::put_text(buf, 0u64, "{\"played\":");
+    at = jdoc::put_u64(buf, at, stats[0]);
+    at = jdoc::put_text(buf, at, ",\"won\":");
+    at = jdoc::put_u64(buf, at, stats[1]);
+    at = jdoc::put_text(buf, at, ",\"streak\":");
+    at = jdoc::put_u64(buf, at, stats[2]);
+    at = jdoc::put_text(buf, at, ",\"max\":");
+    at = jdoc::put_u64(buf, at, stats[3]);
+    at = jdoc::put_text(buf, at, ",\"dist\":[");
+    let mut i: u64 = 4u64;
+    while i < STATS_LEN {
+        if i > 4u64 {
+            at = jdoc::put_text(buf, at, ",");
+        }
+        at = jdoc::put_u64(buf, at, stats[i]);
+        i = i +% 1u64;
+    }
+    at = jdoc::put_text(buf, at, "],\"daily\":");
+    at = jdoc::put_string(buf, at, day_text);
+    at = jdoc::put_text(buf, at, ",\"tries\":");
+    at = jdoc::put_u64(buf, at, tries);
+    at = jdoc::put_byte(buf, at, b'}');
+    return at;
 }
 
 @test
@@ -1014,16 +1583,17 @@ fn test_letter_states_keep_the_best_mark() -> u64 effect(pure) {
 
 @test
 fn test_random_and_numbered_puzzles_stay_inside_the_list() -> u64 effect(pure) {
-    // Reference values of splitmix64 from state 0.
-    let mut s: u64 = 0u64;
-    if splitmix64(s) != 0xE220A8397B1DCDAFu64 { return 1u64; }
-    if splitmix64(s) != 0x6E789E6AA1B965F4u64 { return 2u64; }
+    // Reference values of SplitMix64 from state 0: the stdlib's, which the
+    // day's word comes from.
+    let mut s: random::SplitMix64 = random::splitmix64_seed(0u64);
+    if random::splitmix64_next(s) != 0xE220A8397B1DCDAFu64 { return 1u64; }
+    if random::splitmix64_next(s) != 0x6E789E6AA1B965F4u64 { return 2u64; }
 
     let count: u64 = word_count(WORDS);
     if count < 1u64 { return 3u64; }
-    let mut state: u64 = 0x1234567u64;
+    let mut state: random::Pcg64 = dice::seeded(0x1234567u64);
     for k in 0..64u64 {
-        let idx: u64 = random_index(count, state);
+        let idx: u64 = dice::below(state, count);
         if idx >= count { return 4u64; }
         if nth_word(WORDS, idx).len != WORD_LEN { return 5u64; }
         // Random rounds use numbers, and those lead back to whole words.
@@ -1032,7 +1602,7 @@ fn test_random_and_numbered_puzzles_stay_inside_the_list() -> u64 effect(pure) {
         if nth_word(WORDS, puzzle_index(count, number)).len != WORD_LEN { return 12u64; }
     }
     // A list of one word always gives that word.
-    if random_index(1u64, state) != 0u64 { return 6u64; }
+    if mixed_index(1u64, s) != 0u64 { return 6u64; }
     if random_puzzle(1u64, state) != 1u64 { return 13u64; }
     // Puzzle numbers count from 1 and wrap around.
     if puzzle_index(count, 1u64) != 0u64 { return 7u64; }
@@ -1040,5 +1610,264 @@ fn test_random_and_numbered_puzzles_stay_inside_the_list() -> u64 effect(pure) {
     let past: u64 = count +% 3u64;
     if past < 1u64 { return 9u64; }
     if puzzle_index(count, past) != 2u64 { return 10u64; }
+    return 0u64;
+}
+
+@test
+fn test_dates_go_back_and_forth() -> u64 effect(pure) {
+    // Known days.
+    if days_from_civil(1970u64, 1u64, 1u64) != 0u64 { return 1u64; }
+    if days_from_civil(2000u64, 1u64, 1u64) != DAY_MIN { return 2u64; }
+    if days_from_civil(2024u64, 2u64, 29u64) != 19782u64 { return 3u64; }
+    if days_from_civil(2026u64, 12u64, 28u64) != 20815u64 { return 4u64; }
+    if days_from_civil(9999u64, 12u64, 31u64) != DAY_MAX { return 5u64; }
+    // The other way, for every 997th day of the range.
+    let mut z: u64 = DAY_MIN;
+    while z <= DAY_MAX {
+        let date: Date = civil_from_days(z);
+        if date_day(date.y, date.m, date.d) != z { return 6u64; }
+        z = z +% 997u64;
+    }
+    // The ends of the range, and the days around a leap day.
+    let leap: Date = civil_from_days(19782u64);
+    if leap.y != 2024u64 || leap.m != 2u64 || leap.d != 29u64 { return 7u64; }
+    let first: Date = civil_from_days(0u64);
+    if first.y != 1970u64 || first.m != 1u64 || first.d != 1u64 { return 8u64; }
+    let last: Date = civil_from_days(DAY_MAX);
+    if last.y != 9999u64 || last.m != 12u64 || last.d != 31u64 { return 9u64; }
+    let march: Date = civil_from_days(19783u64);
+    if march.y != 2024u64 || march.m != 3u64 || march.d != 1u64 { return 10u64; }
+    let new_year: Date = civil_from_days(20454u64);
+    if new_year.y != 2026u64 || new_year.m != 1u64 || new_year.d != 1u64 { return 11u64; }
+    // Month lengths, with the leap years of both kinds.
+    if days_in_month(2023u64, 2u64) != 28u64 || days_in_month(2024u64, 2u64) != 29u64 { return 12u64; }
+    if days_in_month(1900u64, 2u64) != 28u64 || days_in_month(2000u64, 2u64) != 29u64 { return 13u64; }
+    if days_in_month(2026u64, 4u64) != 30u64 || days_in_month(2026u64, 12u64) != 31u64 { return 14u64; }
+    // Dates that are not dates.
+    if date_day(2023u64, 2u64, 29u64) != NONE { return 15u64; }
+    if date_day(1900u64, 2u64, 29u64) != NONE { return 16u64; }
+    if date_day(2026u64, 13u64, 1u64) != NONE || date_day(2026u64, 0u64, 10u64) != NONE { return 17u64; }
+    if date_day(2026u64, 12u64, 32u64) != NONE || date_day(2026u64, 12u64, 0u64) != NONE { return 18u64; }
+    if date_day(1999u64, 12u64, 31u64) != NONE { return 19u64; }
+    if date_day(2000u64, 2u64, 29u64) != 11016u64 { return 20u64; }
+    return 0u64;
+}
+
+@test
+fn test_dates_read_and_written() -> u64 effect(pure) {
+    // Read.
+    if parse_date("2026-12-28") != 20815u64 { return 1u64; }
+    if parse_date("2000-01-01") != DAY_MIN || parse_date("9999-12-31") != DAY_MAX { return 2u64; }
+    if parse_date("2000-02-29") != 11016u64 { return 3u64; }
+    if parse_date("2023-02-29") != NONE { return 4u64; }
+    if parse_date("1999-12-31") != NONE { return 5u64; }
+    if parse_date("2026-1-28") != NONE { return 6u64; }
+    if parse_date("2026-12-28 ") != NONE { return 7u64; }
+    if parse_date("2026/12/28") != NONE { return 8u64; }
+    if parse_date("abcd-ef-gh") != NONE { return 9u64; }
+    if parse_date("2026-13-01") != NONE || parse_date("2026-00-01") != NONE { return 10u64; }
+    if parse_date("2026-12-00") != NONE || parse_date("2026-12-32") != NONE { return 11u64; }
+    if parse_date("") != NONE { return 12u64; }
+    arena mem(256u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        // Written.
+        put_date(buf, 20815u64);
+        if !same_text(buf[0..10], "2026-12-28") { return 13u64; }
+        put_date(buf, DAY_MIN);
+        if !same_text(buf[0..10], "2000-01-01") { return 14u64; }
+        put_date(buf, DAY_MAX);
+        if !same_text(buf[0..10], "9999-12-31") { return 15u64; }
+        put_date(buf, 19782u64);
+        if !same_text(buf[0..10], "2024-02-29") { return 16u64; }
+        put_day8(buf, 20815u64);
+        if !same_text(buf[0..8], "20261228") { return 17u64; }
+        // What is read back is what was written.
+        put_date(buf, 11017u64);
+        if parse_date(buf[0..10]) != 11017u64 { return 18u64; }
+        put_code_head(buf, 20815u64, 3u64);
+        if !same_text(buf[0..15], "RWD-20261228-3-") { return 19u64; }
+        put_code_head(buf, DAY_MAX, 0u64);
+        if !same_text(buf[0..15], "RWD-99991231-0-") { return 20u64; }
+        // The pieces.
+        put_tag(buf, "\x00\x0f\x10\xa5\xff\x7f");
+        if !same_text(buf[0..12], "000f10a5ff7f") { return 21u64; }
+        if !tag_is(buf, "\x00\x0f\x10\xa5\xff\x7f") { return 22u64; }
+        if tag_is(buf, "\x00\x0f\x10\xa5\xff\x7e") { return 23u64; }
+        if !hex_at(buf) { return 24u64; }
+        put_tag(buf, "\x00\x0f\x10\xa5\xff\x7f");
+        buf[11] = b'g';
+        if hex_at(buf) { return 25u64; }
+        if hex_value(b'0') != 0u64 || hex_value(b'9') != 9u64 { return 26u64; }
+        if hex_value(b'a') != 10u64 || hex_value(b'f') != 15u64 { return 27u64; }
+        if hex_value(b'A') != 16u64 || hex_value(b'g') != 16u64 || hex_value(b' ') != 16u64 { return 28u64; }
+    }
+    return 0u64;
+}
+
+// The day's word is a word of the list, the same every time, and moves on from day to day.
+@test
+fn test_the_daily_word() -> u64 effect(pure) {
+    // Known days, worked out the same way in Python.
+    if !word_is(daily_word(WORDS, 20812u64), "PHONE") { return 1u64; }
+    if !word_is(daily_word(WORDS, 20815u64), "GIVEN") { return 2u64; }
+    if !word_is(daily_word(WORDS, 20816u64), "REFER") { return 3u64; }
+    if !word_is(daily_word(WORDS, 21180u64), "YOUNG") { return 4u64; }
+    // Every day of a year: a word of the list, the same every time, and the day's
+    // number in range.
+    let mut day: u64 = DAY_MIN;
+    while day < DAY_MIN +% 366u64 {
+        if day > DAY_MAX {
+            return 9u64;
+        }
+        let w: Slice<u8> = daily_word(WORDS, day);
+        if w.len != WORD_LEN {
+            return 5u64;
+        }
+        if !is_word(WORDS, w) {
+            return 6u64;
+        }
+        if !word_is(daily_word(WORDS, day), w) {
+            return 8u64;
+        }
+        let count: u64 = word_count(WORDS);
+        if count < 1u64 {
+            return 10u64;
+        }
+        let number: u64 = daily_number(count, day);
+        if number < 1u64 {
+            return 7u64;
+        }
+        if number > count {
+            return 7u64;
+        }
+        day = day +% 1u64;
+    }
+    // A list without words has no word of the day.
+    if daily_word("\n\n", DAY_MIN).len != 0u64 { return 10u64; }
+    // A small list: the day's word is one of its words.
+    let w: Slice<u8> = daily_word("CRANE\nSLATE\nPLANT\n", 20815u64);
+    if !word_is(w, "CRANE") {
+        if !word_is(w, "SLATE") {
+            if !word_is(w, "PLANT") { return 11u64; }
+        }
+    }
+    return 0u64;
+}
+
+// Codes are checked, and changed ones are not.
+@test
+fn test_codes_check() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let scratch: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let out32: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let code: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let answer: Slice<u8> = daily_word(WORDS, 20815u64);
+        if answer.len != WORD_LEN { return 1u64; }
+        disjoint_check(answer, scratch);
+        disjoint_check(answer, out32);
+        disjoint_check(answer, code);
+        // A win in three on 2026-12-28, and a loss: the reference strings from Python.
+        if daily_code(answer, 20815u64, 3u64, scratch, out32, code) != CODE_LEN { return 2u64; }
+        if !same_text(code[0..27], "RWD-20261228-3-593573f9c46b") { return 3u64; }
+        if daily_code(answer, 20815u64, 0u64, scratch, out32, code) != CODE_LEN { return 4u64; }
+        if !same_text(code[0..27], "RWD-20261228-0-d09bcd38dec6") { return 5u64; }
+        // Both check.
+        daily_code(answer, 20815u64, 3u64, scratch, out32, code);
+        if check_code(WORDS, code[0..27], scratch, out32) != CHECK_OK { return 6u64; }
+        daily_code(answer, 20815u64, 0u64, scratch, out32, code);
+        if check_code(WORDS, code[0..27], scratch, out32) != CHECK_OK { return 7u64; }
+        // The guesses changed.
+        daily_code(answer, 20815u64, 3u64, scratch, out32, code);
+        code[13] = b'4';
+        if check_code(WORDS, code[0..27], scratch, out32) != CHECK_WRONG { return 8u64; }
+        // One digit of the tag changed, at either end.
+        daily_code(answer, 20815u64, 3u64, scratch, out32, code);
+        code[15] = b'0';
+        if check_code(WORDS, code[0..27], scratch, out32) != CHECK_WRONG { return 9u64; }
+        daily_code(answer, 20815u64, 3u64, scratch, out32, code);
+        code[26] = b'0';
+        if check_code(WORDS, code[0..27], scratch, out32) != CHECK_WRONG { return 10u64; }
+        // The day changed: a code of one day is not a code of the next.
+        daily_code(answer, 20815u64, 3u64, scratch, out32, code);
+        code[11] = b'9';
+        if check_code(WORDS, code[0..27], scratch, out32) != CHECK_WRONG { return 11u64; }
+        // A code of the day's word of one list, checked against another list, is
+        // wrong, and against its own, right.
+        let small: Slice<u8> = "CRANE\nSLATE\nPLANT\n";
+        let small_word: Slice<u8> = daily_word(small, 20815u64);
+        if small_word.len != WORD_LEN { return 12u64; }
+        disjoint_check(small_word, scratch);
+        disjoint_check(small_word, out32);
+        disjoint_check(small_word, code);
+        daily_code(small_word, 20815u64, 2u64, scratch, out32, code);
+        if check_code(small, code[0..27], scratch, out32) != CHECK_OK { return 13u64; }
+        if check_code(WORDS, code[0..27], scratch, out32) != CHECK_WRONG { return 14u64; }
+        if check_code("\n\n", code[0..27], scratch, out32) != CHECK_NO_WORD { return 15u64; }
+        // Not codes.
+        if check_code(WORDS, code[0..26], scratch, out32) != CHECK_MALFORMED { return 16u64; }
+        if check_code(WORDS, "RWD-20261328-3-593573f9c46b", scratch, out32) != CHECK_MALFORMED { return 17u64; }
+        if check_code(WORDS, "RWD-20260230-3-593573f9c46b", scratch, out32) != CHECK_MALFORMED { return 18u64; }
+        if check_code(WORDS, "RWD-19991231-3-593573f9c46b", scratch, out32) != CHECK_MALFORMED { return 19u64; }
+        if check_code(WORDS, "RWD-20261228-7-593573f9c46b", scratch, out32) != CHECK_MALFORMED { return 20u64; }
+        if check_code(WORDS, "RWD-20261228--593573f9c46b", scratch, out32) != CHECK_MALFORMED { return 21u64; }
+        if check_code(WORDS, "RWD-20261228-3-593573F9C46B", scratch, out32) != CHECK_MALFORMED { return 22u64; }
+        if check_code(WORDS, "RWD-20261228-3-593573f9c46g", scratch, out32) != CHECK_MALFORMED { return 23u64; }
+        if check_code(WORDS, "RWD-20261228-3-593573f9c46", scratch, out32) != CHECK_MALFORMED { return 24u64; }
+        if check_code(WORDS, "RWD_20261228-3-593573f9c46b", scratch, out32) != CHECK_MALFORMED { return 25u64; }
+        if check_code(WORDS, "rwd-20261228-3-593573f9c46b", scratch, out32) != CHECK_MALFORMED { return 26u64; }
+        if check_code(WORDS, "", scratch, out32) != CHECK_MALFORMED { return 27u64; }
+        // A code may be made for any five letters: the tag is under the key it was
+        // made with, and the checker uses the day's word it can find.
+        daily_code("QUIRK", 20815u64, 6u64, scratch, out32, code);
+        if check_code("QUIRK\n", code[0..27], scratch, out32) != CHECK_OK { return 28u64; }
+    }
+    return 0u64;
+}
+
+// The statistics as a file: games recorded in order (streaks, the best streak,
+// the distribution), the file written and read back, the last challenge's date
+// and tries with it, and files that are not statistics.
+@test
+fn test_the_statistics_file() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let stats: MutSlice<u64> = mem.alloc_slice::<u64>(STATS_LEN);
+        let back: MutSlice<u64> = mem.alloc_slice::<u64>(STATS_LEN);
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let date: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        // Three wins in a row, a loss, a win: 5 played, 4 won, streak 1, best 3.
+        record_game(stats, true, 3u64);
+        record_game(stats, true, 1u64);
+        record_game(stats, true, 6u64);
+        record_game(stats, false, 6u64);
+        record_game(stats, true, 4u64);
+        if stats[0] != 5u64 || stats[1] != 4u64 || stats[2] != 1u64 || stats[3] != 3u64 { return 1u64; }
+        if stats[4] != 1u64 || stats[5] != 0u64 || stats[6] != 1u64 || stats[7] != 1u64 || stats[8] != 0u64 || stats[9] != 1u64 { return 2u64; }
+        // Written, as text.
+        put_date(date, 20816u64);
+        let n: u64 = write_stats(buf, stats, date[0..10], 4u64);
+        let want: Slice<u8> = "{\"played\":5,\"won\":4,\"streak\":1,\"max\":3,\"dist\":[1,0,1,1,0,1],\"daily\":\"2026-12-29\",\"tries\":4}";
+        if n != want.len { return 3u64; }
+        if !jdoc::text_is(buf, n, 0u64, n, want) { return 4u64; }
+        // Read back.
+        let mut last_day: u64 = 0u64;
+        let mut last_tries: u64 = 0u64;
+        if !read_stats(buf, n, back, last_day, last_tries, date) { return 5u64; }
+        if back[0] != 5u64 || back[1] != 4u64 || back[2] != 1u64 || back[3] != 3u64 { return 6u64; }
+        if back[4] != 1u64 || back[5] != 0u64 || back[6] != 1u64 || back[7] != 1u64 || back[8] != 0u64 || back[9] != 1u64 { return 7u64; }
+        if last_day != 20816u64 || last_tries != 4u64 { return 8u64; }
+        // A file with a member this version does not know is still statistics.
+        let other: Slice<u8> = "{\"played\": 2, \"won\": 2, \"streak\": 2, \"max\": 2, \"dist\": [0, 2], \"daily\": \"2026-12-28\", \"tries\": 2, \"note\": \"x\"}";
+        if !read_stats(other, other.len, back, last_day, last_tries, date) { return 9u64; }
+        if back[0] != 2u64 || back[5] != 2u64 || back[9] != 0u64 || last_day != 20815u64 || last_tries != 2u64 { return 10u64; }
+        // Not statistics: no file, a bare number, an object without "played".
+        if read_stats("", 0u64, back, last_day, last_tries, date) { return 11u64; }
+        if last_day != NONE { return 12u64; }
+        let bare: Slice<u8> = "12345";
+        if read_stats(bare, bare.len, back, last_day, last_tries, date) { return 13u64; }
+        let nope: Slice<u8> = "{\"won\": 3}";
+        if read_stats(nope, nope.len, back, last_day, last_tries, date) { return 14u64; }
+        // A file too small for the text: nothing past its end.
+        if write_stats(buf[0..8u64], stats, date[0..10], 4u64) != 8u64 { return 15u64; }
+    }
     return 0u64;
 }

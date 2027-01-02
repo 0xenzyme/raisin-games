@@ -1,12 +1,14 @@
 // 2048 logic: 4x4 board of tile values (0 empty), slide/merge, spawn, win/lose.
+// Pure: no rendering, no input, no clock. The one random choice, where a new
+// tile goes and whether it is a 4, is the caller's generator (`common/rng`,
+// which is `stdlib::random`).
 module g2048_core;
+
+import stdlib::random;
+import ../common/rng as dice;
 
 const G_SIDE: u64 = 4u64;
 const G_CELLS: u64 = 16u64;
-
-fn lcg(seed: u64) -> u64 effect(pure) {
-    return seed *% 6364136223846793005u64 +% 1442695040888963407u64;
-}
 
 @verify(checked)
 fn idx(x: u64, y: u64) -> u64 effect(pure) {
@@ -124,28 +126,28 @@ fn empty_count(board: MutSlice<u64>) -> u64 effect(pure) {
     return n;
 }
 
+// A new tile on an empty cell, each as likely: a 4 once in ten, a 2 otherwise.
+// A full board gets nothing. Advances `rng`.
 @verify(checked)
-fn spawn(board: inout MutSlice<u64>, seed: u64) -> u64 effect(pure) {
+fn spawn(board: inout MutSlice<u64>, rng: inout random::Pcg64) -> void effect(pure) {
     let empty: u64 = empty_count(board);
     if empty == 0u64 {
-        return seed;
+        return;
     }
-    let mut s: u64 = lcg(seed);
-    let mut pick: u64 = (s >> 33u64) % empty;
+    let mut pick: u64 = dice::below(rng, empty);
     let mut val: u64 = 2u64;
-    if ((s >> 48u64) % 10u64) == 0u64 {
+    if dice::one_in(rng, 10u64) {
         val = 4u64;
     }
     for i in 0..G_CELLS {
         if board[i] == 0u64 {
             if pick == 0u64 {
                 board[i] = val;
-                return s;
+                return;
             }
             pick = pick -% 1u64;
         }
     }
-    return s;
 }
 
 @verify(checked)
@@ -218,14 +220,36 @@ fn test_spawn_fills_exactly_one_empty_cell() -> u64 effect(pure) {
         for i in 0..G_CELLS { board[i] = 0u64; }
         board[0] = 2u64;
         if empty_count(board) != 15u64 { return 1u64; }
-        let seed: u64 = spawn(board, 1u64);
-        if seed == 0u64 { return 2u64; }
-        if empty_count(board) != 14u64 { return 3u64; }
-        // A full board has nowhere to spawn: the seed comes back unchanged.
+        let mut rng: random::Pcg64 = dice::seeded(1u64);
+        spawn(board, rng);
+        if empty_count(board) != 14u64 { return 2u64; }
+        if board[0] != 2u64 { return 6u64; }
+        // A full board has nowhere to spawn.
         for i in 0..G_CELLS { board[i] = 2u64; }
-        let idle: u64 = spawn(board, 7u64);
-        if idle != 7u64 { return 4u64; }
-        if empty_count(board) != 0u64 { return 5u64; }
+        spawn(board, rng);
+        if empty_count(board) != 0u64 { return 3u64; }
+        // Every cell gets a tile over enough spawns on an empty board, and the
+        // tiles are 2s and 4s only.
+        let mut seen: MutSlice<u8> = mem.alloc_slice::<u8>(G_CELLS);
+        for i in 0..G_CELLS { seen[i] = 0u8; }
+        let mut fours: u64 = 0u64;
+        for _k in 0..2000u64 {
+            for i in 0..G_CELLS { board[i] = 0u64; }
+            spawn(board, rng);
+            if empty_count(board) != G_CELLS - 1u64 { return 4u64; }
+            for i in 0..G_CELLS {
+                if board[i] != 0u64 {
+                    if board[i] != 2u64 && board[i] != 4u64 { return 5u64; }
+                    seen[i] = 1u8;
+                    if board[i] == 4u64 { fours = fours +% 1u64; }
+                }
+            }
+        }
+        for i in 0..G_CELLS {
+            if seen[i] != 1u8 { return 7u64; }
+        }
+        // A 4 once in ten: between 5% and 15% of 2000.
+        if fours < 100u64 || fours > 300u64 { return 8u64; }
     }
     return 0u64;
 }
