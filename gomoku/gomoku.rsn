@@ -1,0 +1,1452 @@
+// Gomoku for the terminal: two at one keyboard, against the heuristic player, or two
+// machines over UDP.
+//
+// Usage:
+//   raisin build gomoku/gomoku.rsn -o /tmp/gomoku --cpu scalar
+//   scripts/play.sh /tmp/gomoku hotseat [n]              two at one keyboard
+//   scripts/play.sh /tmp/gomoku ai [n] [white]           you against the heuristic player
+//   scripts/play.sh /tmp/gomoku host <port> [n] [auto]   wait for a guest; you play black
+//   scripts/play.sh /tmp/gomoku join <ip> <port> [auto]  join a host; you play white
+//   /tmp/gomoku sim <games> [n]                          the heuristic player against itself
+//
+// `n` is the board size, 5 to 15; 9 by default. `auto` lets the heuristic player pick
+// your stones. The host and the guest need no terminal when `auto` is given.
+
+module raisin_gomoku;
+
+import stdlib::os;
+import stdlib::str;
+import stdlib::net;
+import stdlib::random;
+import ./gomoku_core as core;
+import ../common/term as term;
+
+const MODE_HOTSEAT: u64 = 0u64;
+const MODE_AI: u64 = 1u64;
+const MODE_HOST: u64 = 2u64;
+const MODE_GUEST: u64 = 3u64;
+const MODE_SIM: u64 = 4u64;
+const MODE_NONE: u64 = 5u64;
+
+// How long between sendings of the same datagram, and how long a knock may go unanswered.
+const RESEND_MS: u64 = 300u64;
+const KNOCK_MS: u64 = 5000u64;
+// How long a key is waited for before the socket is looked at again.
+const KEY_MS: u64 = 100u64;
+
+// The heuristic player thinks on a thread of its own. The worker gets a copy of
+// the board, the game and a place for its answer in `job`: job[0] is the cell,
+// NONE until the worker wrote it, job[1] is 1 once the cell is there, job[2..5]
+// are the game's n, ply and over. The main thread goes on drawing, reading keys
+// and handling the socket meanwhile; it places the stone when the cell has come
+// and the board is still the one the worker was given, and it waits for the
+// worker to exit before the arena that holds its stack goes.
+//
+// The child that `os::thread_spawn_raw` starts goes on in the function that
+// spawned it, with a private copy of that function's frame (v1.4; until #60 and
+// #61 were fixed it shared the parent's frame and ran 0x20 above the top of its
+// stack). What the two threads share is the arena and the heap: the board copy
+// and the `job` slots, and nothing else while the worker runs.
+const THINK_STACK: u64 = 262144u64;
+// The worker's exit is waited for in 10 ms steps, at most this many times: a
+// worker sets job[1] right before it exits, so this is a moment, and the bound is
+// for a thread that never exits.
+const JOIN_WAITS: u64 = 300u64;
+
+struct Thinker {
+    // The worker's stack.
+    stack: MutSlice<u8>,
+    // tid[0] is set to 1 before a spawn; the kernel clears it when the worker
+    // exits (CLONE_CHILD_CLEARTID), which is what the main thread waits for.
+    tid: MutSlice<u32>,
+    job: MutSlice<u64>,
+    // The board and the game the worker was given.
+    board: MutSlice<u8>,
+    game: core::Game,
+    // Whether a worker is running.
+    busy: bool,
+}
+
+// What the line under the board says, beyond whose move it is.
+const SAY_NOTHING: u64 = 0u64;
+const SAY_OCCUPIED: u64 = 1u64;
+const SAY_NOT_YOUR_MOVE: u64 = 2u64;
+const SAY_AGAIN_WAITING: u64 = 3u64;
+
+// What a key press led to.
+const ACT_NONE: u64 = 0u64;
+const ACT_QUIT: u64 = 1u64;
+// A stone of ours is on the board and has to be sent.
+const ACT_STONE: u64 = 2u64;
+// We want another game, and have not asked yet.
+const ACT_ASK: u64 = 3u64;
+
+// What the screen and the main loop need to know beyond the game.
+struct Ui {
+    mode: u64,
+    // Whether the heuristic player picks the stones of that colour.
+    auto_black: u64,
+    auto_white: u64,
+    cursor_x: u64,
+    cursor_y: u64,
+    say: u64,
+    // The last stone on the board, NONE when there is none.
+    last_x: u64,
+    last_y: u64,
+    // When what was last sent, in ms; 0 before the first time.
+    sent_at: u64,
+    hello_at: u64,
+    again_at: u64,
+    // Where we knock, for the screen.
+    peer: u64,
+    // The channel's pairing code, 0 before the keys are agreed.
+    pair: u64,
+}
+
+@verify(checked)
+fn ui_new(mode: u64) -> Ui effect(pure) {
+    return Ui { mode: mode, auto_black: 0u64, auto_white: 0u64, cursor_x: 0u64, cursor_y: 0u64, say: SAY_NOTHING,
+                last_x: core::NONE, last_y: core::NONE, sent_at: 0u64, hello_at: 0u64, again_at: 0u64, peer: 0u64, pair: 0u64 };
+}
+
+@verify(checked)
+fn is_net(mode: u64) -> bool effect(pure) {
+    return mode == MODE_HOST || mode == MODE_GUEST;
+}
+
+// The colour this screen plays. At one keyboard, both.
+@verify(checked)
+fn my_color(ui: Ui) -> u8 effect(pure) {
+    if ui.mode == MODE_GUEST {
+        return core::WHITE;
+    }
+    return core::BLACK;
+}
+
+// Whether the stone to move now is ours to place.
+@verify(checked)
+fn mine(ui: Ui, g: core::Game) -> bool effect(pure) {
+    if is_net(ui.mode) {
+        return core::to_move(g) == my_color(ui);
+    }
+    return true;
+}
+
+@verify(checked)
+fn ai_picks(ui: Ui, color: u8) -> bool effect(pure) {
+    if color == core::BLACK {
+        return ui.auto_black != 0u64;
+    }
+    return ui.auto_white != 0u64;
+}
+
+// "127.0.0.1" as the number the socket wants; 0 when it is not an address.
+@verify(checked)
+fn parse_ip(text: Slice<u8>) -> u32 effect(pure) {
+    let mut ip: u32 = 0u32;
+    let mut part: u32 = 0u32;
+    let mut digits: u64 = 0u64;
+    let mut dots: u64 = 0u64;
+    for i in 0..text.len {
+        let c: u8 = text[i];
+        if c == b'.' {
+            if digits == 0u64 || part > 255u32 {
+                return 0u32;
+            }
+            ip = (ip << 8u32) | part;
+            part = 0u32;
+            digits = 0u64;
+            dots = dots +% 1u64;
+        } else if c >= b'0' && c <= b'9' {
+            part = part *% 10u32 +% ((c -% b'0') as u32);
+            digits = digits +% 1u64;
+            if part > 255u32 {
+                return 0u32;
+            }
+        } else {
+            return 0u32;
+        }
+    }
+    if digits == 0u64 || dots != 3u64 {
+        return 0u32;
+    }
+    return (ip << 8u32) | part;
+}
+
+@verify(checked)
+// `v` as eight lowercase hex digits.
+@verify(checked)
+fn put_hex8(out: inout MutSlice<u8>, pos: inout u64, v: u64) -> void effect(pure) {
+    for i in 0..8u64 {
+        let shift: u64 = (7u64 - i) * 4u64;
+        out[pos] = core::hex_char((v >> shift) & 15u64);
+        pos = pos +% 1u64;
+    }
+}
+
+fn put_ip(out: inout MutSlice<u8>, pos: inout u64, ip: u32) -> void effect(pure) {
+    term::put_u64(out, pos, ((ip >> 24u32) & 255u32) as u64);
+    term::put_bytes(out, pos, ".");
+    term::put_u64(out, pos, ((ip >> 16u32) & 255u32) as u64);
+    term::put_bytes(out, pos, ".");
+    term::put_u64(out, pos, ((ip >> 8u32) & 255u32) as u64);
+    term::put_bytes(out, pos, ".");
+    term::put_u64(out, pos, (ip & 255u32) as u64);
+}
+
+// One cell of the board: the stone, the last stone underlined, the cursor on yellow.
+@verify(checked)
+fn put_cell(out: inout MutSlice<u8>, pos: inout u64, cell: u8, here: bool, last: bool) -> void effect(pure) {
+    if here {
+        if cell == core::BLACK {
+            term::put_bytes(out, pos, "\x1b[43;30m X \x1b[0m");
+        } else if cell == core::WHITE {
+            term::put_bytes(out, pos, "\x1b[43;1;37m O \x1b[0m");
+        } else {
+            term::put_bytes(out, pos, "\x1b[43m   \x1b[0m");
+        }
+        return;
+    }
+    if cell == core::BLACK {
+        if last {
+            term::put_bytes(out, pos, "\x1b[0;4;7m X \x1b[0m");
+        } else {
+            term::put_bytes(out, pos, "\x1b[0;7m X \x1b[0m");
+        }
+    } else if cell == core::WHITE {
+        if last {
+            term::put_bytes(out, pos, "\x1b[0;1;4m O \x1b[0m");
+        } else {
+            term::put_bytes(out, pos, "\x1b[0;1m O \x1b[0m");
+        }
+    } else {
+        term::put_bytes(out, pos, "\x1b[0;90m . \x1b[0m");
+    }
+}
+
+// Who won, as a sentence.
+@verify(checked)
+fn put_result(out: inout MutSlice<u8>, pos: inout u64, g: core::Game) -> void effect(pure) {
+    if g.over == 1u64 {
+        term::put_bytes(out, pos, "Black wins.");
+    } else if g.over == 2u64 {
+        term::put_bytes(out, pos, "White wins.");
+    } else {
+        term::put_bytes(out, pos, "A draw.");
+    }
+}
+
+// The whole screen: the title, the board with its letters and numbers, whose move it
+// is and what happened last, and the keys.
+@verify(checked)
+fn render(out: inout MutSlice<u8>, pos: inout u64, g: core::Game, b: MutSlice<u8>, ui: Ui, net: core::Net, port: u64) -> void effect(pure) {
+    term::put_bytes(out, pos, "\x1b[H  GOMOKU ");
+    term::put_u64(out, pos, g.n);
+    term::put_bytes(out, pos, "x");
+    term::put_u64(out, pos, g.n);
+    term::put_bytes(out, pos, "   ");
+    if ui.mode == MODE_HOTSEAT {
+        term::put_bytes(out, pos, "TWO AT ONE KEYBOARD");
+    } else if ui.mode == MODE_AI {
+        if ai_picks(ui, core::BLACK) {
+            term::put_bytes(out, pos, "HEURISTIC: BLACK   YOU: WHITE");
+        } else {
+            term::put_bytes(out, pos, "YOU: BLACK   HEURISTIC: WHITE");
+        }
+    } else if ui.mode == MODE_HOST {
+        term::put_bytes(out, pos, "HOST   UDP PORT ");
+        term::put_u64(out, pos, port);
+    } else {
+        term::put_bytes(out, pos, "GUEST OF ");
+        put_ip(out, pos, net::peer_ip(net.peer));
+        term::put_bytes(out, pos, ":");
+        term::put_u64(out, pos, (net::peer_port(net.peer)) as u64);
+    }
+    term::put_bytes(out, pos, "\x1b[K\n\n    ");
+
+    for x in 0..g.n {
+        out[pos] = b' ';
+        pos = pos +% 1u64;
+        out[pos] = (b'A' as u64 +% x) as u8;
+        pos = pos +% 1u64;
+        out[pos] = b' ';
+        pos = pos +% 1u64;
+    }
+    term::put_bytes(out, pos, "\x1b[K\n");
+
+    for y in 0..g.n {
+        if y < 9u64 {
+            out[pos] = b' ';
+            pos = pos +% 1u64;
+        }
+        term::put_u64(out, pos, y +% 1u64);
+        term::put_bytes(out, pos, "  ");
+        for x in 0..g.n {
+            let cell: u8 = b[y * g.n + x];
+            let here: bool = x == ui.cursor_x && y == ui.cursor_y;
+            let last: bool = ui.last_x != core::NONE && x == ui.last_x && y == ui.last_y;
+            put_cell(out, pos, cell, here, last);
+        }
+        term::put_bytes(out, pos, "\x1b[K\n");
+    }
+
+    term::put_bytes(out, pos, "\n  ");
+    if is_net(ui.mode) && net.linked == 0u64 {
+        if ui.pair != 0u64 {
+            // The keys are agreed; the first sealed datagram back links the channel.
+            if ui.mode == MODE_HOST {
+                term::put_bytes(out, pos, "Waiting for the guest to confirm the channel.");
+            } else {
+                term::put_bytes(out, pos, "Waiting for the host to confirm the channel.");
+            }
+        } else if ui.mode == MODE_HOST {
+            term::put_bytes(out, pos, "Waiting for a guest to knock.");
+        } else {
+            term::put_bytes(out, pos, "Knocking at ");
+            put_ip(out, pos, net::peer_ip(net.peer));
+            term::put_bytes(out, pos, ":");
+            term::put_u64(out, pos, (net::peer_port(net.peer)) as u64);
+            term::put_bytes(out, pos, " ...");
+        }
+    } else if is_net(ui.mode) && net.left != 0u64 {
+        term::put_bytes(out, pos, "The other player left.");
+    } else if is_net(ui.mode) && core::net_lost(net) {
+        term::put_bytes(out, pos, "The other player has stopped answering.");
+    } else if g.over != 0u64 && is_net(ui.mode) {
+        // Over the network the other side has to agree to another game.
+        put_result(out, pos, g);
+        if net.again_local != 0u64 {
+            term::put_bytes(out, pos, "   Asked for another game, waiting ...");
+        } else {
+            term::put_bytes(out, pos, "   R: ANOTHER GAME");
+        }
+    } else if g.over != 0u64 {
+        put_result(out, pos, g);
+    } else if is_net(ui.mode) {
+        if mine(ui, g) {
+            if ai_picks(ui, core::to_move(g)) {
+                term::put_bytes(out, pos, "The heuristic player is thinking for you ...");
+            } else if core::to_move(g) == core::BLACK {
+                term::put_bytes(out, pos, "Your move, black.");
+            } else {
+                term::put_bytes(out, pos, "Your move, white.");
+            }
+        } else {
+            term::put_bytes(out, pos, "Waiting for the other player's ");
+            if core::to_move(g) == core::BLACK {
+                term::put_bytes(out, pos, "black");
+            } else {
+                term::put_bytes(out, pos, "white");
+            }
+            term::put_bytes(out, pos, " ...");
+        }
+    } else if g.over == 0u64 && ui.mode == MODE_AI && ai_picks(ui, core::to_move(g)) {
+        term::put_bytes(out, pos, "The heuristic player is thinking ...");
+    } else if core::to_move(g) == core::BLACK {
+        term::put_bytes(out, pos, "Black to move.");
+    } else {
+        term::put_bytes(out, pos, "White to move.");
+    }
+    if ui.say == SAY_OCCUPIED {
+        term::put_bytes(out, pos, "   That cell is taken.");
+    } else if ui.say == SAY_NOT_YOUR_MOVE {
+        term::put_bytes(out, pos, "   Not your move.");
+    }
+    term::put_bytes(out, pos, "\x1b[K\n");
+    // The pairing code, once there are keys: the same on both screens, or someone is in between.
+    if is_net(ui.mode) && ui.pair != 0u64 {
+        term::put_bytes(out, pos, "  PAIR ");
+        put_hex8(out, pos, ui.pair);
+        term::put_bytes(out, pos, "   the same on both screens means nobody is in between\x1b[K\n");
+    }
+    term::put_bytes(out, pos, "\n  ARROWS MOVE   SPACE OR ENTER: PLACE");
+    if is_net(ui.mode) {
+        term::put_bytes(out, pos, "   R: ANOTHER GAME   ESC: QUIT\x1b[K\n");
+    } else {
+        term::put_bytes(out, pos, "   U: TAKE BACK   R: AGAIN   ESC: QUIT\x1b[K\n");
+    }
+}
+
+@verify(checked)
+fn draw(frame: inout MutSlice<u8>, pos: inout u64, g: core::Game, b: MutSlice<u8>, ui: Ui, net: core::Net, port: u64) -> void effect(io) {
+    render(frame, pos, g, b, ui, net, port);
+    let _w: i64 = os::stdout_write(frame[0..pos]);
+}
+
+// Whether `text` is somewhere in the first `len` bytes of `buf`.
+@verify(checked)
+fn find_text(buf: Slice<u8>, len: u64, text: Slice<u8>) -> bool effect(pure) {
+    if text.len > len {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i +% text.len <= len {
+        let mut same: bool = true;
+        let mut k: u64 = 0u64;
+        while k < text.len {
+            if buf[i +% k] != text[k] {
+                same = false;
+            }
+            k = k +% 1u64;
+        }
+        if same {
+            return true;
+        }
+        i = i +% 1u64;
+    }
+    return false;
+}
+
+// Where the cursor goes after a stone was taken back: onto the stone that is now last.
+@verify(checked)
+fn follow_last(g: core::Game, hx: MutSlice<u64>, hy: MutSlice<u64>, ui: inout Ui) -> void effect(pure) {
+    if g.ply == 0u64 {
+        ui.last_x = core::NONE;
+        ui.last_y = core::NONE;
+        return;
+    }
+    ui.last_x = hx[g.ply -% 1u64];
+    ui.last_y = hy[g.ply -% 1u64];
+    ui.cursor_x = ui.last_x;
+    ui.cursor_y = ui.last_y;
+}
+
+// What one key press does. The stones placed here are the player's own; the socket
+// is left to the main loop, which sends what ACT_STONE and ACT_ASK announce.
+@verify(checked)
+fn act(key: u64, g: inout core::Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>, ui: inout Ui, net: inout core::Net) -> u64 effect(pure) {
+    if key == term::KEY_NONE {
+        return ACT_NONE;
+    }
+    if key == term::KEY_QUIT {
+        return ACT_QUIT;
+    }
+    if key == term::KEY_RESTART {
+        if g.over == 0u64 {
+            return ACT_NONE;
+        }
+        if is_net(ui.mode) {
+            if net.again_local == 0u64 && net.linked != 0u64 {
+                core::net_ask_again(net, g.ply);
+                return ACT_ASK;
+            }
+            return ACT_NONE;
+        }
+        core::try_reset(g, b);
+        ui.last_x = core::NONE;
+        ui.last_y = core::NONE;
+        ui.cursor_x = g.n / 2u64;
+        ui.cursor_y = g.n / 2u64;
+        ui.say = SAY_NOTHING;
+        return ACT_NONE;
+    }
+    // The cursor moves any time; stones only while the game runs.
+    if key == term::KEY_LEFT {
+        if ui.cursor_x > 0u64 {
+            ui.cursor_x = ui.cursor_x -% 1u64;
+        }
+    } else if key == term::KEY_RIGHT {
+        if ui.cursor_x +% 1u64 < g.n {
+            ui.cursor_x = ui.cursor_x +% 1u64;
+        }
+    } else if key == term::KEY_UP {
+        if ui.cursor_y > 0u64 {
+            ui.cursor_y = ui.cursor_y -% 1u64;
+        }
+    } else if key == term::KEY_DOWN {
+        if ui.cursor_y +% 1u64 < g.n {
+            ui.cursor_y = ui.cursor_y +% 1u64;
+        }
+    } else if key == term::KEY_UNDO {
+        if is_net(ui.mode) {
+            return ACT_NONE;
+        }
+        if g.ply == 0u64 {
+            ui.say = SAY_NOTHING;
+            return ACT_NONE;
+        }
+        // Against the heuristic player, a take-back returns to your own move: two stones
+        // when it is your move, one when the other is still to come.
+        let mut steps: u64 = 1u64;
+        if ui.mode == MODE_AI && g.over == 0u64 && !ai_picks(ui, core::to_move(g)) {
+            steps = 2u64;
+        }
+        if steps > g.ply {
+            steps = g.ply;
+        }
+        let mut k: u64 = 0u64;
+        while k < steps {
+            core::try_undo(g, b, hx, hy);
+            k = k +% 1u64;
+        }
+        follow_last(g, hx, hy, ui);
+        if g.ply == 0u64 {
+            ui.cursor_x = g.n / 2u64;
+            ui.cursor_y = g.n / 2u64;
+        }
+        ui.say = SAY_NOTHING;
+    } else if key == term::KEY_DROP || key == term::KEY_CONFIRM {
+        if g.over != 0u64 {
+            return ACT_NONE;
+        }
+        if !mine(ui, g) {
+            ui.say = SAY_NOT_YOUR_MOVE;
+            return ACT_NONE;
+        }
+        let r: u64 = core::try_place(g, b, hx, hy, ui.cursor_x, ui.cursor_y);
+        if r == core::REFUSED {
+            ui.say = SAY_OCCUPIED;
+            return ACT_NONE;
+        }
+        ui.say = SAY_NOTHING;
+        ui.last_x = ui.cursor_x;
+        ui.last_y = ui.cursor_y;
+        return ACT_STONE;
+    }
+    return ACT_NONE;
+}
+
+// The heuristic player's stone, if it is one of its moves: picked here and now,
+// placed, marked as the last, and announced like a stone of the player's own.
+// The socket is left to the main loop.
+@verify(checked)
+fn think(g: inout core::Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>, ui: inout Ui) -> u64 effect(pure) {
+    if g.over != 0u64 {
+        return ACT_NONE;
+    }
+    if !ai_picks(ui, core::to_move(g)) {
+        return ACT_NONE;
+    }
+    let cell: u64 = core::try_best(g, b);
+    return place_thought(g, b, hx, hy, ui, cell);
+}
+
+// A cell the heuristic player picked, placed as its stone; ACT_NONE for no cell
+// or one that is taken.
+@verify(checked)
+fn place_thought(g: inout core::Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>, ui: inout Ui, cell: u64) -> u64 effect(pure) {
+    if cell == core::NONE || g.n == 0u64 {
+        return ACT_NONE;
+    }
+    let y: u64 = cell / g.n;
+    let x: u64 = cell - y * g.n;
+    if core::try_place(g, b, hx, hy, x, y) == core::REFUSED {
+        return ACT_NONE;
+    }
+    ui.last_x = x;
+    ui.last_y = y;
+    return ACT_STONE;
+}
+
+@verify(checked)
+fn thinker_new(stack_mem: MutSlice<u8>, tid: MutSlice<u32>, job: MutSlice<u64>, board: MutSlice<u8>) -> Thinker effect(pure) {
+    atomic::store_u64(job, 0u64, core::NONE);
+    atomic::store_u64(job, 1u64, 0u64);
+    atomic::store_u32(tid, 0u64, 0u32);
+    return Thinker { stack: stack_mem, tid: tid, job: job, board: board,
+                     game: core::Game { n: 0u64, ply: 0u64, over: 0u64 }, busy: false };
+}
+
+// The worker's work, on the worker's own stack: it thinks over the copy of the
+// board for the game in `job`, and puts the cell where the main thread will see
+// it, the flag last.
+@verify(checked)
+fn think_job(job: MutSlice<u64>, board: MutSlice<u8>) -> void effect(pure) {
+    if job.len < 5u64 {
+        return;
+    }
+    let g: core::Game = core::Game { n: atomic::load_u64(job, 2u64), ply: atomic::load_u64(job, 3u64), over: atomic::load_u64(job, 4u64) };
+    let cell: u64 = core::try_best(g, board);
+    atomic::store_u64(job, 0u64, cell);
+    atomic::fence();
+    atomic::store_u64(job, 1u64, 1u64);
+}
+
+// The worker is given the position and started; whether it is running. False
+// when the system gave no thread, and then nothing runs: the caller thinks on
+// the main thread, as before there was a thread. The child goes on from the
+// spawn with the result 0 and its own copy of this frame, does the work, and
+// exits; it never comes back to this function's end.
+@verify(checked)
+fn start_thinking(th: inout Thinker, g: core::Game, b: Slice<u8>) -> bool effect(io) {
+    let cells: u64 = g.n * g.n;
+    if cells > th.board.len || cells > b.len {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i < cells {
+        th.board[i] = b[i];
+        i = i +% 1u64;
+    }
+    th.game = g;
+    atomic::store_u64(th.job, 0u64, core::NONE);
+    atomic::store_u64(th.job, 1u64, 0u64);
+    atomic::store_u64(th.job, 2u64, g.n);
+    atomic::store_u64(th.job, 3u64, g.ply);
+    atomic::store_u64(th.job, 4u64, g.over);
+    atomic::store_u32(th.tid, 0u64, 1u32);
+    let job: MutSlice<u64> = th.job;
+    let board: MutSlice<u8> = th.board;
+    let t: i64 = os::thread_spawn_raw(th.stack, th.tid);
+    if t == 0i64 {
+        think_job(job, board);
+        os::thread_exit(0i32);
+    }
+    if t <= 0i64 {
+        return false;
+    }
+    th.busy = true;
+    return true;
+}
+
+// Waits for the worker to exit, which the kernel reports by clearing the marker;
+// at most JOIN_WAITS waits of 10 ms, so that a worker that never exits is not
+// waited for forever. After this no worker runs.
+@verify(checked)
+fn join_thinker(th: inout Thinker) -> void effect(io) {
+    let mut waits: u64 = 0u64;
+    while atomic::load_u32(th.tid, 0u64) != 0u32 && waits < JOIN_WAITS {
+        let _r: i64 = os::futex_wait(th.tid, 0u64, 1u32, 10u64);
+        waits = waits +% 1u64;
+    }
+    th.busy = false;
+}
+
+// One datagram out. The bytes are already in `wire`.
+@verify(checked)
+fn send(fd: i64, wire: Slice<u8>, len: u64, peer: u64) -> i64 effect(io) {
+    if len == 0u64 {
+        return 0i64;
+    }
+    return os::udp_sendto(fd, wire, len, peer);
+}
+
+// The stone in flight, encoded.
+@verify(checked)
+fn enc_flight(net: core::Net, wire: inout MutSlice<u8>) -> u64 effect(pure)
+    ensures(result <= wire.len)
+{
+    return core::enc_move(wire, net.out_ply, net.out_x, net.out_y);
+}
+
+// Sends `len` bytes of `wire` sealed, as everything after the handshake goes.
+@verify(checked)
+fn send_sealed(fd: i64, sec: inout core::Sec, wire: Slice<u8>, len: u64, peer: u64, out: inout MutSlice<u8>) -> i64 effect(io)
+    requires(wire.len >= len)
+    requires(sec.keys.len >= core::KEYS_LEN)
+    ensures(sec.keys.len >= core::KEYS_LEN)
+{
+    let sealed_len: u64 = core::seal(sec, wire, len, out);
+    return send(fd, out, sealed_len, peer);
+}
+
+// Looks at the socket: every datagram waiting is handled (opened first, if it is
+// sealed), replies go out sealed, and what is due to be sent again is sent. Returns
+// what the datagrams led to, as core::EV_* bits.
+@verify(checked)
+fn net_step(fd: i64, sec: inout core::Sec, net: inout core::Net, g: inout core::Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>,
+            ui: inout Ui, now: u64, rx: inout MutSlice<u8>, from: inout MutSlice<u64>, wire: inout MutSlice<u8>, out: inout MutSlice<u8>, scratch: inout MutSlice<u8>) -> u64 effect(io)
+    requires(sec.keys.len >= core::KEYS_LEN)
+    ensures(sec.keys.len >= core::KEYS_LEN)
+{
+    let mut ev: u64 = 0u64;
+    let mut seen: u64 = 0u64;
+    while seen < 64u64 {
+        let ready: i64 = os::udp_poll(fd, 0u64);
+        if ready != 1i64 {
+            break;
+        }
+        let n: i64 = os::udp_recvfrom(fd, rx, from);
+        if n <= 0i64 {
+            break;
+        }
+        seen = seen +% 1u64;
+        let before: u64 = g.ply;
+        let reply: u64 = core::take_packet(sec, net, g, b, hx, hy, rx, (n as u64), from[0], out, scratch, ev);
+        if reply > 0u64 {
+            let _s: i64 = send(fd, out, reply, from[0]);
+        }
+        if (ev & core::EV_MOVE) != 0u64 {
+            ui.last_x = hx[before];
+            ui.last_y = hy[before];
+        }
+        if (ev & core::EV_RESET) != 0u64 {
+            ui.last_x = core::NONE;
+            ui.last_y = core::NONE;
+            ui.cursor_x = g.n / 2u64;
+            ui.cursor_y = g.n / 2u64;
+        }
+    }
+    // What is due to be sent again.
+    if net.linked == 0u64 {
+        // Before the keys: the guest knocks. After them: the guest sends its key again,
+        // the host its sealed OK, until the first sealed datagram comes back.
+        if (now -% ui.hello_at) >= RESEND_MS {
+            if ui.mode == MODE_GUEST && sec.ready == 0u64 {
+                let len: u64 = core::enc_hello(wire);
+                let _s: i64 = send(fd, wire, len, net.peer);
+                ui.hello_at = now;
+            }
+            if ui.mode == MODE_GUEST && sec.ready != 0u64 && wire.len >= 4u64 + 2u64 * core::KEY_BYTES {
+                let len: u64 = core::enc_key(wire, sec);
+                let _s: i64 = send(fd, wire, len, net.peer);
+                ui.hello_at = now;
+            }
+            if ui.mode == MODE_HOST && sec.ready != 0u64 {
+                let len: u64 = core::enc_ok(wire);
+                let _s: i64 = send_sealed(fd, sec, wire, len, net.peer, out);
+                ui.hello_at = now;
+            }
+        }
+    } else {
+        if core::net_in_flight(net) && (now -% ui.sent_at) >= RESEND_MS {
+            let len: u64 = enc_flight(net, wire);
+            let _s: i64 = send_sealed(fd, sec, wire, len, net.peer, out);
+            core::net_sent(net);
+            ui.sent_at = now;
+        }
+        if net.again_local != 0u64 && (now -% ui.again_at) >= RESEND_MS {
+            let len: u64 = core::enc_again(wire, net.again_local);
+            let _s: i64 = send_sealed(fd, sec, wire, len, net.peer, out);
+            ui.again_at = now;
+        }
+    }
+    return ev;
+}
+
+// A stone of ours, placed by `act` or `think`: recorded as the one in flight and sent.
+@verify(checked)
+fn send_stone(fd: i64, sec: inout core::Sec, net: inout core::Net, g: core::Game, x: u64, y: u64, ui: inout Ui, now: u64, wire: inout MutSlice<u8>, out: inout MutSlice<u8>) -> void effect(io)
+    requires(sec.keys.len >= core::KEYS_LEN)
+    ensures(sec.keys.len >= core::KEYS_LEN)
+{
+    core::net_start_move(net, g.ply, x, y);
+    let len: u64 = enc_flight(net, wire);
+    let _s: i64 = send_sealed(fd, sec, wire, len, net.peer, out);
+    core::net_sent(net);
+    ui.sent_at = now;
+}
+
+// `games` between the heuristic player and itself on an n x n board, each opened at a
+// different cell so that they differ: the report, written to `buf`. Returns its length.
+@verify(checked)
+fn sim_report(games: u64, n: u64, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>, buf: inout MutSlice<u8>) -> u64 effect(pure) {
+    let mut pos: u64 = 0u64;
+    let mut black: u64 = 0u64;
+    let mut white: u64 = 0u64;
+    let mut draws: u64 = 0u64;
+    let mut u: Ui = ui_new(MODE_AI);
+    u.auto_black = 1u64;
+    u.auto_white = 1u64;
+    let mut k: u64 = 0u64;
+    while k < games {
+        let mut g: core::Game = core::Game { n: n, ply: 0u64, over: 0u64 };
+        core::try_reset(g, b);
+        // The opening stone of every game but the first: the k-th empty cell.
+        if k > 0u64 {
+            let cell: u64 = core::try_kth_empty(b, g, (k -% 1u64) % (n * n));
+            if cell != core::NONE {
+                let oy: u64 = cell / n;
+                let ox: u64 = cell - oy * n;
+                core::try_place(g, b, hx, hy, ox, oy);
+            }
+        }
+        let mut guard: u64 = 0u64;
+        while g.over == 0u64 && guard < n * n {
+            if think(g, b, hx, hy, u) == ACT_NONE {
+                break;
+            }
+            guard = guard +% 1u64;
+        }
+        term::put_bytes(buf, pos, "game ");
+        term::put_u64(buf, pos, k +% 1u64);
+        term::put_bytes(buf, pos, ": ");
+        if g.over == 1u64 {
+            term::put_bytes(buf, pos, "black wins");
+            black = black +% 1u64;
+        } else if g.over == 2u64 {
+            term::put_bytes(buf, pos, "white wins");
+            white = white +% 1u64;
+        } else if g.over == 3u64 {
+            term::put_bytes(buf, pos, "a draw");
+            draws = draws +% 1u64;
+        } else {
+            term::put_bytes(buf, pos, "unfinished");
+        }
+        term::put_bytes(buf, pos, " after ");
+        term::put_u64(buf, pos, g.ply);
+        term::put_bytes(buf, pos, " moves\n");
+        k = k +% 1u64;
+    }
+    term::put_bytes(buf, pos, "games ");
+    term::put_u64(buf, pos, games);
+    term::put_bytes(buf, pos, " on ");
+    term::put_u64(buf, pos, n);
+    term::put_bytes(buf, pos, "x");
+    term::put_u64(buf, pos, n);
+    term::put_bytes(buf, pos, ": black ");
+    term::put_u64(buf, pos, black);
+    term::put_bytes(buf, pos, ", white ");
+    term::put_u64(buf, pos, white);
+    term::put_bytes(buf, pos, ", draws ");
+    term::put_u64(buf, pos, draws);
+    term::put_bytes(buf, pos, "\n");
+    return pos;
+}
+
+@verify(checked)
+fn usage() -> u64 effect(io) {
+    let _e: i64 = os::stderr_write("usage: gomoku hotseat [n] | ai [n] [white] | host <port> [n] [auto] | join <ip> <port> [auto] | sim <games> [n]\n       n is the board size, 5 to 15\n");
+    return 2u64;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(524288u64) {
+        let frame: MutSlice<u8> = mem.alloc_slice::<u8>(16384u64);
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(4096u64);
+        let report: MutSlice<u8> = mem.alloc_slice::<u8>(65536u64);
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_N * core::MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let wire: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let rx: MutSlice<u8> = mem.alloc_slice::<u8>(2048u64);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let scratch: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let keys: MutSlice<u8> = mem.alloc_slice::<u8>(core::KEYS_LEN);
+        let secret: MutSlice<u8> = mem.alloc_slice::<u8>(core::KEY_BYTES);
+        let from: MutSlice<u64> = mem.alloc_slice::<u64>(1u64);
+        let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        // Our side of the encrypted channel. The secret is the operating system's random
+        // bytes; should there be none, it is drawn from the clock, which is worse.
+        let mut sec: core::Sec = core::sec_new(keys);
+        let got_random: i64 = os::getrandom(secret, core::KEY_BYTES);
+        if got_random != (core::KEY_BYTES as i64) {
+            let mut mix: random::SplitMix64 = random::splitmix64_seed(term::random_seed(kbuf));
+            for i in 0..core::KEY_BYTES {
+                secret[i] = (random::splitmix64_next(mix) >> 56u64) as u8;
+            }
+        }
+        core::sec_setup(sec, secret);
+
+        let mut mode: u64 = MODE_NONE;
+        let mut n: u64 = 9u64;
+        let mut port: u64 = 0u64;
+        let mut ip: u32 = 0u32;
+        let mut games: u64 = 1u64;
+        let mut auto: bool = false;
+        let mut white: bool = false;
+        // The words after the mode: for host its port then the size, for join the address
+        // then the port, for sim the number of games then the size, for the others the size.
+        let args: u64 = os::arg_count();
+        let mut slot: u64 = 1u64;
+        let mut idx: u64 = 0u64;
+        while slot < args {
+            let got: i64 = os::arg_copy(slot, abuf);
+            slot = slot +% 1u64;
+            if got <= 0i64 {
+                continue;
+            }
+            if got >= (abuf.len as i64) {
+                return usage();
+            }
+            let arg: Slice<u8> = abuf[0..(got as u64)];
+            if mode == MODE_NONE {
+                if str::str_eq(arg, "hotseat") {
+                    mode = MODE_HOTSEAT;
+                } else if str::str_eq(arg, "ai") {
+                    mode = MODE_AI;
+                } else if str::str_eq(arg, "host") {
+                    mode = MODE_HOST;
+                } else if str::str_eq(arg, "join") {
+                    mode = MODE_GUEST;
+                } else if str::str_eq(arg, "sim") {
+                    mode = MODE_SIM;
+                } else {
+                    return usage();
+                }
+                continue;
+            }
+            if str::str_eq(arg, "auto") {
+                auto = true;
+                continue;
+            }
+            if str::str_eq(arg, "white") {
+                white = true;
+                continue;
+            }
+            if mode == MODE_GUEST && idx == 0u64 {
+                ip = parse_ip(arg);
+                if ip == 0u32 {
+                    return usage();
+                }
+            } else {
+                let v: i64 = str::str_parse_u64(arg);
+                if v < 0i64 {
+                    return usage();
+                }
+                if mode == MODE_HOST && idx == 0u64 {
+                    port = v as u64;
+                } else if mode == MODE_GUEST && idx == 1u64 {
+                    port = v as u64;
+                } else if mode == MODE_SIM && idx == 0u64 {
+                    games = v as u64;
+                } else {
+                    n = v as u64;
+                }
+            }
+            idx = idx +% 1u64;
+        }
+        if mode == MODE_NONE {
+            return usage();
+        }
+        if mode == MODE_SIM {
+            if n < core::MIN_N || n > core::MAX_N || games < 1u64 || games > 1000u64 {
+                return usage();
+            }
+            let len: u64 = sim_report(games, n, b, hx, hy, report);
+            let _w: i64 = os::stdout_write(report[0..len]);
+            return 0u64;
+        }
+        if n < core::MIN_N || n > core::MAX_N {
+            return usage();
+        }
+        if mode == MODE_GUEST && (ip == 0u32 || port == 0u64 || port > 65535u64) {
+            return usage();
+        }
+
+        let mut ui: Ui = ui_new(mode);
+        if auto {
+            ui.auto_black = 1u64;
+            ui.auto_white = 1u64;
+        }
+        if mode == MODE_AI {
+            // The heuristic player takes one colour: the other one is yours.
+            if white {
+                ui.auto_black = 1u64;
+                ui.auto_white = 0u64;
+            } else {
+                ui.auto_black = 0u64;
+                ui.auto_white = 1u64;
+            }
+        }
+
+        // A terminal, unless the heuristic player picks our stones over the network.
+        let tty: bool = term::raw_mode(true) == 0i64;
+        if !tty {
+            if !(is_net(mode) && auto) {
+                let _e: i64 = os::stderr_write("gomoku: needs a terminal on stdin, e.g. scripts/play.sh /tmp/gomoku\n");
+                return 2u64;
+            }
+        }
+        let mut fd: i64 = -1i64;
+        let mut net: core::Net = core::net_new(0u64, 0u64);
+        if mode == MODE_HOST {
+            // Any address, so that guests from other machines find us.
+            fd = os::udp_bind(0u32, (port as u32), 65536u32, false);
+            if fd < 0i64 {
+                let _e: i64 = os::stderr_write("gomoku: cannot listen on the UDP port, it may be taken\n");
+                let _r: i64 = term::raw_mode(false);
+                return 2u64;
+            }
+            let bound: i64 = os::udp_local_port(fd);
+            if bound > 0i64 {
+                port = bound as u64;
+            }
+            net = core::net_new(core::ROLE_HOST, 0u64);
+            let mut pos: u64 = 0u64;
+            term::put_bytes(report, pos, "gomoku: waiting for a guest on UDP port ");
+            term::put_u64(report, pos, port);
+            term::put_bytes(report, pos, "\n");
+            let _w: i64 = os::stderr_write(report[0..pos]);
+        } else if mode == MODE_GUEST {
+            fd = os::udp_bind(0u32, 0u32, 65536u32, false);
+            if fd < 0i64 {
+                let _e: i64 = os::stderr_write("gomoku: cannot open a UDP socket\n");
+                let _r: i64 = term::raw_mode(false);
+                return 2u64;
+            }
+            ui.peer = net::peer_pack(ip, (port as u32));
+            net = core::net_new(core::ROLE_GUEST, ui.peer);
+        }
+
+        // The heuristic player's worker and its buffers, in this arena for as long as the game lasts.
+        let mut th: Thinker = thinker_new(mem.alloc_slice::<u8>(THINK_STACK), mem.alloc_slice::<u32>(4u64),
+                                          mem.alloc_slice::<u64>(5u64), mem.alloc_slice::<u8>(core::MAX_N * core::MAX_N));
+
+        let mut g: core::Game = core::Game { n: n, ply: 0u64, over: 0u64 };
+        core::try_reset(g, b);
+        ui.cursor_x = n / 2u64;
+        ui.cursor_y = n / 2u64;
+        if tty {
+            let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+        }
+        let mut pos: u64 = 0u64;
+        let mut quit: bool = false;
+        let mut code: u64 = 0u64;
+        let started: u64 = os::monotonic_ms();
+        ui.hello_at = started -% RESEND_MS;
+        let mut ready_at: u64 = 0u64;
+
+        while !quit {
+            let now: u64 = os::monotonic_ms();
+            let mut ev: u64 = 0u64;
+            if is_net(mode) {
+                ev = net_step(fd, sec, net, g, b, hx, hy, ui, now, rx, from, wire, out, scratch);
+            }
+            if is_net(mode) && ui.pair == 0u64 && sec.ready != 0u64 {
+                ui.pair = core::sec_code(sec);
+                ready_at = now;
+            }
+            if is_net(mode) {
+                if mode == MODE_GUEST && net.linked == 0u64 && sec.ready == 0u64 && (now -% started) >= KNOCK_MS {
+                    let _e: i64 = os::stderr_write("gomoku: no answer\n");
+                    code = 1u64;
+                    quit = true;
+                }
+                // Keys agreed but no sealed datagram back in time: the other side is gone,
+                // or someone is answering for it.
+                if net.linked == 0u64 && ready_at != 0u64 && (now -% ready_at) >= KNOCK_MS {
+                    let _e: i64 = os::stderr_write("gomoku: the other player did not confirm the channel\n");
+                    code = 1u64;
+                    quit = true;
+                }
+                if core::net_lost(net) {
+                    let _e: i64 = os::stderr_write("gomoku: the other player stopped answering\n");
+                    code = 1u64;
+                    quit = true;
+                }
+            }
+            // A worker that has thought: waited out, and its stone placed if the board is
+            // still the one it was given (a reset or a stone taken back in the meantime
+            // changes the move number, and then the cell is for another game).
+            if th.busy && atomic::load_u64(th.job, 1u64) != 0u64 {
+                join_thinker(th);
+                let cell: u64 = atomic::load_u64(th.job, 0u64);
+                if g.over == 0u64 && g.ply == th.game.ply && g.n == th.game.n && ai_picks(ui, core::to_move(g)) {
+                    let a: u64 = place_thought(g, b, hx, hy, ui, cell);
+                    if a == ACT_STONE && is_net(mode) {
+                        send_stone(fd, sec, net, g, ui.last_x, ui.last_y, ui, now, wire, out);
+                    }
+                }
+            }
+            // The heuristic player's move, when it is its move and no other stone of
+            // ours is waiting for its acknowledgement: thought over on a thread that
+            // starts here, or here and now when the system gave no thread.
+            if !quit && !th.busy && g.over == 0u64 {
+                let free: bool = !is_net(mode) || (net.linked != 0u64 && mine(ui, g) && !core::net_in_flight(net));
+                if free && ai_picks(ui, core::to_move(g)) && !start_thinking(th, g, b) {
+                    let a: u64 = think(g, b, hx, hy, ui);
+                    if a == ACT_STONE && is_net(mode) {
+                        send_stone(fd, sec, net, g, ui.last_x, ui.last_y, ui, now, wire, out);
+                    }
+                }
+            }
+            if tty {
+                pos = 0u64;
+                draw(frame, pos, g, b, ui, net, port);
+            } else if is_net(mode) && !quit {
+                if g.over != 0u64 {
+                    // Without a terminal there is nobody to press R or Esc: the result
+                    // is the output, and the end.
+                    pos = 0u64;
+                    term::put_bytes(report, pos, "gomoku: ");
+                    if g.over == 1u64 {
+                        term::put_bytes(report, pos, "black wins");
+                    } else if g.over == 2u64 {
+                        term::put_bytes(report, pos, "white wins");
+                    } else {
+                        term::put_bytes(report, pos, "a draw");
+                    }
+                    term::put_bytes(report, pos, " after ");
+                    term::put_u64(report, pos, g.ply);
+                    term::put_bytes(report, pos, " moves\n");
+                    let _w: i64 = os::stdout_write(report[0..pos]);
+                    quit = true;
+                } else {
+                    // Nothing to look at: wait a moment for the socket, less when a
+                    // worker is about to come back with a stone.
+                    if th.busy {
+                        let _p: i64 = os::udp_poll(fd, 20000u64);
+                    } else {
+                        let _p: i64 = os::udp_poll(fd, 100000u64);
+                    }
+                }
+            }
+
+            // A key, if there is a terminal.
+            let mut key: u64 = term::KEY_NONE;
+            if tty && !quit {
+                key = term::read_key(kbuf, KEY_MS);
+            }
+            let a: u64 = act(key, g, b, hx, hy, ui, net);
+            if a == ACT_QUIT {
+                quit = true;
+            } else if a == ACT_STONE && is_net(mode) && net.linked != 0u64 {
+                send_stone(fd, sec, net, g, ui.last_x, ui.last_y, ui, now, wire, out);
+            } else if a == ACT_ASK {
+                let len: u64 = core::enc_again(wire, net.again_local);
+                let _s: i64 = send_sealed(fd, sec, wire, len, net.peer, out);
+                ui.again_at = now;
+            }
+            if (ev & core::EV_BYE) != 0u64 {
+                // The other player left: show it for a moment, then go too.
+                quit = true;
+                if tty {
+                    pos = 0u64;
+                    draw(frame, pos, g, b, ui, net, port);
+                    let _z: i64 = os::sleep_ms(1500u64);
+                }
+            }
+        }
+
+        // Leaving: a worker that is still thinking is waited for, since its stack is
+        // in the arena that goes next.
+        if th.busy {
+            join_thinker(th);
+        }
+        // The other player is told, three times, since one datagram may be lost.
+        if is_net(mode) && net.linked != 0u64 {
+            let len: u64 = core::enc_bye(wire);
+            let mut k: u64 = 0u64;
+            while k < 3u64 {
+                let _s: i64 = send_sealed(fd, sec, wire, len, net.peer, out);
+                let _z: i64 = os::sleep_ms(20u64);
+                k = k +% 1u64;
+            }
+        }
+        if fd >= 0i64 {
+            os::fd_close(fd);
+        }
+        if tty {
+            let _raw_off: i64 = term::raw_mode(false);
+            let _show: i64 = os::stdout_write("\x1b[?25h\n");
+        }
+        return code;
+    }
+}
+
+// ========================================================================= //
+// Tests
+// ========================================================================= //
+
+@verify(checked)
+@test
+fn test_addresses() -> u64 effect(pure) {
+    if parse_ip("127.0.0.1") != 0x7F000001u32 { return 1u64; }
+    if parse_ip("10.0.0.2") != 0x0A000002u32 { return 2u64; }
+    if parse_ip("192.168.1.300") != 0u32 { return 3u64; }
+    if parse_ip("1.2.3") != 0u32 { return 4u64; }
+    if parse_ip("a.b.c.d") != 0u32 { return 5u64; }
+    if parse_ip("") != 0u32 { return 6u64; }
+    if parse_ip("1.2.3.4.5") != 0u32 { return 7u64; }
+    arena mem(64u64) {
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let mut pos: u64 = 0u64;
+        put_ip(out, pos, 0x7F000001u32);
+        if pos != 9u64 || !find_text(out, pos, "127.0.0.1") { return 8u64; }
+    }
+    return 0u64;
+}
+
+@verify(checked)
+@test
+fn test_the_screen_shows_the_game() -> u64 effect(pure) {
+    arena mem(32768u64) {
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(16384u64);
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_N * core::MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let mut g: core::Game = core::Game { n: 9u64, ply: 0u64, over: 0u64 };
+        core::try_reset(g, b);
+        core::try_place(g, b, hx, hy, 4u64, 4u64);
+        core::try_place(g, b, hx, hy, 0u64, 0u64);
+        core::try_place(g, b, hx, hy, 5u64, 4u64);
+        core::try_place(g, b, hx, hy, 0u64, 1u64);
+        let mut ui: Ui = ui_new(MODE_HOTSEAT);
+        ui.cursor_x = 2u64;
+        ui.cursor_y = 0u64;
+        ui.last_x = 5u64;
+        ui.last_y = 4u64;
+        let net: core::Net = core::net_new(0u64, 0u64);
+        let mut pos: u64 = 0u64;
+        render(out, pos, g, b, ui, net, 0u64);
+        if pos == 0u64 || pos > out.len { return 1u64; }
+        if !find_text(out, pos, "  GOMOKU 9x9   TWO AT ONE KEYBOARD") { return 2u64; }
+        if !find_text(out, pos, "\n     A  B  C  D  E  F  G  H  I \x1b[K\n") { return 3u64; }
+        // The first row: a white stone on A1, the cursor on C1, dots elsewhere.
+        if !find_text(out, pos, "\n 1  \x1b[0;1m O \x1b[0m\x1b[0;90m . \x1b[0m\x1b[43m   \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[K\n") { return 4u64; }
+        // Row 5: a black stone on E5, the last one underlined on F5.
+        if !find_text(out, pos, "\n 5  \x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;7m X \x1b[0m\x1b[0;4;7m X \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[0;90m . \x1b[0m\x1b[K\n") { return 5u64; }
+        // Row 2: a white stone on A2.
+        if !find_text(out, pos, "\n 2  \x1b[0;1m O \x1b[0m\x1b[0;90m . \x1b[0m") { return 6u64; }
+        if !find_text(out, pos, "\n  Black to move.\x1b[K\n\n  ARROWS MOVE   SPACE OR ENTER: PLACE   U: TAKE BACK   R: AGAIN   ESC: QUIT\x1b[K\n") { return 7u64; }
+        if find_text(out, pos, "Waiting") { return 8u64; }
+
+        // The same board, two moves later, won by black; a message under the status.
+        core::try_place(g, b, hx, hy, 6u64, 4u64);
+        core::try_place(g, b, hx, hy, 8u64, 8u64);
+        core::try_place(g, b, hx, hy, 7u64, 4u64);
+        core::try_place(g, b, hx, hy, 8u64, 0u64);
+        core::try_place(g, b, hx, hy, 3u64, 4u64);
+        ui.say = SAY_NOT_YOUR_MOVE;
+        pos = 0u64;
+        render(out, pos, g, b, ui, net, 0u64);
+        if g.over != 1u64 { return 9u64; }
+        if !find_text(out, pos, "\n  Black wins.   Not your move.\x1b[K\n") { return 10u64; }
+
+        // Against the heuristic player.
+        ui = ui_new(MODE_AI);
+        ui.auto_white = 1u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, net, 0u64);
+        if !find_text(out, pos, "  GOMOKU 9x9   YOU: BLACK   HEURISTIC: WHITE") { return 11u64; }
+        core::try_reset(g, b);
+        core::try_place(g, b, hx, hy, 4u64, 4u64);
+        ui.say = SAY_NOTHING;
+        pos = 0u64;
+        render(out, pos, g, b, ui, net, 0u64);
+        if !find_text(out, pos, "\n  The heuristic player is thinking ...\x1b[K\n") { return 12u64; }
+
+        // A host before anybody knocks, then linked and waiting for black, which is not ours.
+        ui = ui_new(MODE_GUEST);
+        ui.peer = net::peer_pack(0x7F000001u32, 47871u32);
+        let mut ng: core::Net = core::net_new(core::ROLE_GUEST, ui.peer);
+        pos = 0u64;
+        render(out, pos, g, b, ui, ng, 47871u64);
+        if !find_text(out, pos, "  GOMOKU 9x9   GUEST OF 127.0.0.1:47871") { return 13u64; }
+        if !find_text(out, pos, "\n  Knocking at 127.0.0.1:47871 ...\x1b[K\n") { return 14u64; }
+        if !find_text(out, pos, "PLACE   R: ANOTHER GAME   ESC: QUIT") { return 15u64; }
+        if find_text(out, pos, "TAKE BACK") { return 16u64; }
+        if find_text(out, pos, "PAIR") { return 36u64; }
+        // Keys agreed, not linked yet: the confirmation is awaited, and the pairing code
+        // shows for the players to compare. The host waits for the guest's word.
+        ui.pair = 0x92348bc8u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, ng, 47871u64);
+        if !find_text(out, pos, "\n  Waiting for the host to confirm the channel.\x1b[K\n  PAIR 92348bc8   the same on both screens means nobody is in between\x1b[K\n") { return 37u64; }
+        let mut nh0: core::Net = core::net_new(core::ROLE_HOST, 0u64);
+        ui = ui_new(MODE_HOST);
+        ui.pair = 0x92348bc8u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, nh0, 47871u64);
+        if !find_text(out, pos, "\n  Waiting for the guest to confirm the channel.\x1b[K\n  PAIR 92348bc8") { return 38u64; }
+        // Linked, with a fresh board: black's move, and black is the host's.
+        ui = ui_new(MODE_GUEST);
+        ui.peer = net::peer_pack(0x7F000001u32, 47871u32);
+        ui.pair = 0x92348bc8u64;
+        core::try_reset(g, b);
+        ng.linked = 1u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, ng, 47871u64);
+        if !find_text(out, pos, "\n  Waiting for the other player's black ...\x1b[K\n  PAIR 92348bc8") { return 17u64; }
+        core::try_reset(g, b);
+        core::try_place(g, b, hx, hy, 3u64, 3u64);
+        pos = 0u64;
+        render(out, pos, g, b, ui, ng, 47871u64);
+        if !find_text(out, pos, "\n  Your move, white.\x1b[K\n") { return 18u64; }
+        ui.auto_white = 1u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, ng, 47871u64);
+        if !find_text(out, pos, "\n  The heuristic player is thinking for you ...\x1b[K\n") { return 19u64; }
+        // The other player is gone, or has stopped answering.
+        ng.left = 1u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, ng, 47871u64);
+        if !find_text(out, pos, "\n  The other player left.\x1b[K\n") { return 20u64; }
+        ng.left = 0u64;
+        ng.out_ply = 1u64;
+        ng.tries = core::TRIES_MAX;
+        pos = 0u64;
+        render(out, pos, g, b, ui, ng, 47871u64);
+        if !find_text(out, pos, "\n  The other player has stopped answering.\x1b[K\n") { return 21u64; }
+        // A game that is over, on the network: another game is offered, or asked for.
+        let mut nh: core::Net = core::net_new(core::ROLE_HOST, 0u64);
+        nh.linked = 1u64;
+        g.over = 2u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, nh, 47871u64);
+        if !find_text(out, pos, "\n  White wins.   R: ANOTHER GAME\x1b[K\n") { return 24u64; }
+        nh.again_local = g.ply;
+        g.over = 3u64;
+        pos = 0u64;
+        render(out, pos, g, b, ui, nh, 47871u64);
+        if !find_text(out, pos, "\n  A draw.   Asked for another game, waiting ...\x1b[K\n") { return 25u64; }
+        // The host, waiting for a knock.
+        nh.linked = 0u64;
+        ui = ui_new(MODE_HOST);
+        pos = 0u64;
+        render(out, pos, g, b, ui, nh, 47871u64);
+        if !find_text(out, pos, "  GOMOKU 9x9   HOST   UDP PORT 47871") { return 22u64; }
+        if !find_text(out, pos, "\n  Waiting for a guest to knock.\x1b[K\n") { return 23u64; }
+        // A 15 x 15 board has two-digit row numbers, and letters up to O.
+        g.n = 15u64;
+        g.over = 0u64;
+        core::try_reset(g, b);
+        ui = ui_new(MODE_HOTSEAT);
+        pos = 0u64;
+        render(out, pos, g, b, ui, nh, 0u64);
+        if !find_text(out, pos, "\n     A  B  C  D  E  F  G  H  I  J  K  L  M  N  O \x1b[K\n") { return 26u64; }
+        if !find_text(out, pos, "\n 9  \x1b[0;90m . \x1b[0m") { return 27u64; }
+        if !find_text(out, pos, "\n10  \x1b[0;90m . \x1b[0m") { return 28u64; }
+        if !find_text(out, pos, "\n15  \x1b[0;90m . \x1b[0m") { return 29u64; }
+    }
+    return 0u64;
+}
+
+// Two at one keyboard, key by key: black's row of five against white's column of four,
+// with the cursor stopped at the edges, three stones refused on taken cells, a stone
+// taken back and placed again, the game won, refused after that, started again, left.
+@verify(checked)
+@test
+fn test_keys_play_a_game() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_N * core::MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let keys: Slice<u8> = "\x06\x01\x01\x01\x01\x01\x03\x03\x03\x03\x03\x06\x02\x02\x02\x02\x04\x04\x04\x04\x06\x02\x06\x01\x01\x01\x01\x01\x03\x03\x03\x06\x02\x02\x02\x02\x02\x04\x04\x04\x06\x02\x06\x01\x01\x01\x01\x01\x01\x03\x03\x06\x02\x02\x02\x02\x02\x02\x04\x04\x06\x02\x06\x01\x01\x01\x01\x01\x01\x01\x03\x06\x0c\x01\x01\x01\x01\x01\x01\x01\x03\x06\x02\x02\x02\x04\x06\x06\x09\x0c\x07";
+        let want: Slice<u8> = "\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x02\x00\x00\x00\x01";
+        let mut g: core::Game = core::Game { n: 9u64, ply: 0u64, over: 0u64 };
+        core::try_reset(g, b);
+        let mut ui: Ui = ui_new(MODE_HOTSEAT);
+        ui.cursor_x = 4u64;
+        ui.cursor_y = 4u64;
+        let mut net: core::Net = core::net_new(0u64, 0u64);
+        let mut i: u64 = 0u64;
+        while i < keys.len {
+            let a: u64 = act((keys[i]) as u64, g, b, hx, hy, ui, net);
+            if a != (want[i]) as u64 { return 1u64; }
+            // The cursor stays on the board, and a refused stone says why.
+            if ui.cursor_x >= g.n || ui.cursor_y >= g.n { return 2u64; }
+            if (keys[i]) as u64 == term::KEY_DROP && a == ACT_NONE && g.over == 0u64 {
+                if ui.say != SAY_OCCUPIED { return 3u64; }
+            }
+            if a == ACT_STONE {
+                if ui.say != SAY_NOTHING { return 4u64; }
+                if ui.last_x != ui.cursor_x || ui.last_y != ui.cursor_y { return 5u64; }
+            }
+            // After the stone that was taken back is placed again: four white stones in
+            // column A, black's row of four in row 5, and black to move.
+            if i == 81u64 {
+                if g.ply != 8u64 || g.over != 0u64 { return 8u64; }
+                if b[3u64 * 9u64 + 0u64] != core::WHITE || b[4u64 * 9u64 + 7u64] != core::BLACK { return 9u64; }
+            }
+            i = i +% 1u64;
+        }
+        if g.ply != 0u64 || g.over != 0u64 { return 6u64; }
+        if ui.cursor_x != 4u64 || ui.cursor_y != 4u64 { return 7u64; }
+    }
+    return 0u64;
+}
+
+// Over the network only your own stones go down, and R asks instead of starting over.
+@verify(checked)
+@test
+fn test_keys_over_the_wire() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_N * core::MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let mut g: core::Game = core::Game { n: 9u64, ply: 0u64, over: 0u64 };
+        core::try_reset(g, b);
+        let mut ui: Ui = ui_new(MODE_GUEST);
+        ui.cursor_x = 4u64;
+        ui.cursor_y = 4u64;
+        let mut net: core::Net = core::net_new(core::ROLE_GUEST, 1u64);
+        // Black's move is not ours.
+        if act(term::KEY_DROP, g, b, hx, hy, ui, net) != ACT_NONE || ui.say != SAY_NOT_YOUR_MOVE { return 1u64; }
+        if act(term::KEY_UNDO, g, b, hx, hy, ui, net) != ACT_NONE { return 2u64; }
+        if g.ply != 0u64 { return 3u64; }
+        // Black's stone arrives; then ours goes down, as white.
+        core::try_place(g, b, hx, hy, 0u64, 0u64);
+        if act(term::KEY_DROP, g, b, hx, hy, ui, net) != ACT_STONE { return 4u64; }
+        if b[4u64 * 9u64 + 4u64] != core::WHITE || g.ply != 2u64 { return 5u64; }
+        // A take-back is not offered over the network.
+        if act(term::KEY_UNDO, g, b, hx, hy, ui, net) != ACT_NONE || g.ply != 2u64 { return 6u64; }
+        // Black wins: R asks for another game, once; the board stays until the answer.
+        core::try_place(g, b, hx, hy, 1u64, 0u64);
+        core::try_place(g, b, hx, hy, 4u64, 5u64);
+        core::try_place(g, b, hx, hy, 2u64, 0u64);
+        core::try_place(g, b, hx, hy, 4u64, 6u64);
+        core::try_place(g, b, hx, hy, 3u64, 0u64);
+        core::try_place(g, b, hx, hy, 4u64, 7u64);
+        core::try_place(g, b, hx, hy, 4u64, 0u64);
+        if g.over != 1u64 { return 7u64; }
+        net.linked = 1u64;
+        if act(term::KEY_RESTART, g, b, hx, hy, ui, net) != ACT_ASK { return 8u64; }
+        if net.again_local != g.ply { return 9u64; }
+        if act(term::KEY_RESTART, g, b, hx, hy, ui, net) != ACT_NONE { return 10u64; }
+        if g.over != 1u64 || g.ply != 9u64 { return 11u64; }
+        // Not linked, there is nobody to ask.
+        net.linked = 0u64;
+        net.again_local = 0u64;
+        if act(term::KEY_RESTART, g, b, hx, hy, ui, net) != ACT_NONE || net.again_local != 0u64 { return 12u64; }
+        if act(term::KEY_QUIT, g, b, hx, hy, ui, net) != ACT_QUIT { return 13u64; }
+    }
+    return 0u64;
+}
+
+// Against the heuristic player a take-back returns to your own move: two stones when
+// it is your move, one when the other's answer is still to come.
+@verify(checked)
+@test
+fn test_take_back_against_the_heuristic_player() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_N * core::MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let mut g: core::Game = core::Game { n: 9u64, ply: 0u64, over: 0u64 };
+        core::try_reset(g, b);
+        let mut ui: Ui = ui_new(MODE_AI);
+        ui.auto_white = 1u64;
+        ui.cursor_x = 4u64;
+        ui.cursor_y = 4u64;
+        let mut net: core::Net = core::net_new(0u64, 0u64);
+        if act(term::KEY_DROP, g, b, hx, hy, ui, net) != ACT_STONE { return 1u64; }
+        if think(g, b, hx, hy, ui) != ACT_STONE { return 2u64; }
+        if g.ply != 2u64 { return 3u64; }
+        // Your move again: a take-back removes the answer and your stone.
+        if act(term::KEY_UNDO, g, b, hx, hy, ui, net) != ACT_NONE || g.ply != 0u64 { return 4u64; }
+        if ui.cursor_x != 4u64 || ui.cursor_y != 4u64 { return 5u64; }
+        // Right after your stone, before the answer: one stone.
+        if act(term::KEY_DROP, g, b, hx, hy, ui, net) != ACT_STONE { return 6u64; }
+        if act(term::KEY_UNDO, g, b, hx, hy, ui, net) != ACT_NONE || g.ply != 0u64 { return 7u64; }
+        // The heuristic player, playing black, moves when asked, not when it is not its move.
+        ui = ui_new(MODE_AI);
+        ui.auto_black = 1u64;
+        ui.auto_white = 0u64;
+        if think(g, b, hx, hy, ui) != ACT_STONE || g.ply != 1u64 { return 8u64; }
+        if think(g, b, hx, hy, ui) != ACT_NONE || g.ply != 1u64 { return 9u64; }
+        if b[4u64 * 9u64 + 4u64] != core::BLACK { return 10u64; }
+        // A full board stops it.
+        let mut full: core::Game = core::Game { n: 5u64, ply: 25u64, over: 0u64 };
+        if think(full, b, hx, hy, ui) != ACT_NONE { return 11u64; }
+    }
+    return 0u64;
+}
+
+@verify(checked)
+@test
+fn test_the_simulation_reports() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(core::MAX_N * core::MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_N * core::MAX_N);
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(4096u64);
+        // On the smallest board the two of them block each other to the end.
+        let len: u64 = sim_report(3u64, 5u64, b, hx, hy, buf);
+        if len == 0u64 || len > buf.len { return 1u64; }
+        if !find_text(buf, len, "game 1: a draw after 25 moves\ngame 2: a draw after 25 moves\ngame 3: a draw after 25 moves\n") { return 2u64; }
+        if !find_text(buf, len, "games 3 on 5x5: black 0, white 0, draws 3\n") { return 3u64; }
+        if find_text(buf, len, "game 4:") || find_text(buf, len, "unfinished") { return 5u64; }
+        // On a 9 x 9 board the games are won: the first and the third by black in 33
+        // moves, the second by white, and so the tally.
+        let len2: u64 = sim_report(3u64, 9u64, b, hx, hy, buf);
+        if !find_text(buf, len2, "game 1: black wins after 33 moves\n") { return 7u64; }
+        if !find_text(buf, len2, "game 2: white wins after ") { return 10u64; }
+        if !find_text(buf, len2, "game 3: black wins after 33 moves\n") { return 9u64; }
+        if !find_text(buf, len2, "games 3 on 9x9: black 2, white 1, draws 0\n") { return 8u64; }
+        if find_text(buf, len2, "game 4:") || find_text(buf, len2, "unfinished") { return 11u64; }
+    }
+    return 0u64;
+}

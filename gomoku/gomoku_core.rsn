@@ -1,0 +1,2185 @@
+// Gomoku logic: the board, the rules, a heuristic player, and the messages two players
+// exchange over UDP, sealed once they have agreed on keys. Pure: no rendering, no
+// input, no clock, no sockets.
+module gomoku_core;
+import stdlib::crypto_x25519;
+import stdlib::crypto_chacha;
+import stdlib::crypto_sha256;
+import stdlib::random;
+
+// What a cell holds.
+const EMPTY: u8 = 0u8;
+const BLACK: u8 = 1u8;
+const WHITE: u8 = 2u8;
+
+// Stones in a row that win.
+const WIN_LEN: u64 = 5u64;
+
+// The largest board; 15 x 15 is the classical one.
+const MAX_N: u64 = 15u64;
+const MIN_N: u64 = 5u64;
+
+// What `place` came to.
+const PLACED: u64 = 0u64;
+const REFUSED: u64 = 1u64;
+const BLACK_WON: u64 = 2u64;
+const WHITE_WON: u64 = 3u64;
+const DRAW: u64 = 4u64;
+
+// "No such cell", for ids.
+const NONE: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// The game: a board of n * n cells, `ply` stones placed so far, and how it stands.
+// `over` is 0 while it runs, 1 when black has won, 2 when white has won, 3 on a draw.
+struct Game {
+    n: u64,
+    ply: u64,
+    over: u64,
+}
+
+// Direction codes, for coordinates that may run off the board.
+const D_NONE: u64 = 0u64;
+const D_UP: u64 = 1u64;
+const D_DOWN: u64 = 2u64;
+
+// The colour to move: black on even plies.
+fn to_move(g: Game) -> u8 effect(pure) {
+    if (g.ply & 1u64) == 0u64 {
+        return BLACK;
+    }
+    return WHITE;
+}
+
+fn other(c: u8) -> u8 effect(pure) {
+    if c == BLACK {
+        return WHITE;
+    }
+    return BLACK;
+}
+
+// One step along a direction code. A step off the board gives `n`, which is no column.
+fn shift(c: u64, d: u64, n: u64) -> u64 effect(pure)
+    requires(c <= n)
+    requires(d < 3u64)
+    ensures(result <= n)
+{
+    if d == D_NONE {
+        return c;
+    }
+    if d == D_UP {
+        if c >= n {
+            return n;
+        }
+        return c + 1u64;
+    }
+    if c < 1u64 {
+        return n;
+    }
+    return c - 1u64;
+}
+
+fn opposite(d: u64) -> u64 effect(pure)
+    requires(d < 3u64)
+    ensures(result < 3u64)
+{
+    if d == D_UP {
+        return D_DOWN;
+    }
+    if d == D_DOWN {
+        return D_UP;
+    }
+    return D_NONE;
+}
+
+// The stones of `color` in a row from (x, y) along (dx, dy), not counting (x, y) itself.
+// `open` is set to 1 when the cell after them is on the board and empty.
+fn scan(b: Slice<u8>, n: u64, x: u64, y: u64, dx: u64, dy: u64, color: u8, open: inout u64) -> u64 effect(pure)
+    requires(b.len >= n * n)
+    requires(x < n)
+    requires(y < n)
+    requires(dx < 3u64)
+    requires(dy < 3u64)
+    requires(n > 0u64)
+{
+    open = 0u64;
+    let mut cx: u64 = x;
+    let mut cy: u64 = y;
+    let mut k: u64 = 0u64;
+    while k < WIN_LEN {
+        cx = shift(cx, dx, n);
+        cy = shift(cy, dy, n);
+        if cx >= n {
+            return k;
+        }
+        if cy >= n {
+            return k;
+        }
+        if b[cy * n + cx] != color {
+            break;
+        }
+        k = k +% 1u64;
+    }
+    // The loop over, the coordinates are checked again before they are used.
+    if cx >= n {
+        return k;
+    }
+    if cy >= n {
+        return k;
+    }
+    if b[cy * n + cx] == EMPTY {
+        open = 1u64;
+    }
+    return k;
+}
+
+// Whether a stone of `color` on (x, y) makes five along the axis (dx, dy).
+fn five_along(b: Slice<u8>, n: u64, x: u64, y: u64, dx: u64, dy: u64, color: u8) -> bool effect(pure)
+    requires(b.len >= n * n)
+    requires(x < n)
+    requires(y < n)
+    requires(dx < 3u64)
+    requires(dy < 3u64)
+    requires(n > 0u64)
+{
+    let mut o1: u64 = 0u64;
+    let mut o2: u64 = 0u64;
+    let a: u64 = scan(b, n, x, y, dx, dy, color, o1);
+    let c: u64 = scan(b, n, x, y, opposite(dx), opposite(dy), color, o2);
+    return a +% c +% 1u64 >= WIN_LEN;
+}
+
+// Whether a stone of `color` on (x, y) wins the game.
+fn wins(b: Slice<u8>, n: u64, x: u64, y: u64, color: u8) -> bool effect(pure)
+    requires(b.len >= n * n)
+    requires(x < n)
+    requires(y < n)
+    requires(n > 0u64)
+{
+    if five_along(b, n, x, y, D_UP, D_NONE, color) {
+        return true;
+    }
+    if five_along(b, n, x, y, D_NONE, D_UP, color) {
+        return true;
+    }
+    if five_along(b, n, x, y, D_UP, D_UP, color) {
+        return true;
+    }
+    return five_along(b, n, x, y, D_UP, D_DOWN, color);
+}
+
+// An empty board.
+fn reset(g: inout Game, b: inout MutSlice<u8>) -> void effect(pure)
+    requires(b.len >= g.n * g.n)
+{
+    g.ply = 0u64;
+    g.over = 0u64;
+    for i in 0..(g.n * g.n) {
+        b[i] = EMPTY;
+    }
+}
+
+// Puts a stone of the colour to move on (x, y), and records it as move number `ply`.
+fn place(g: inout Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>, x: u64, y: u64) -> u64 effect(pure)
+    requires(b.len >= g.n * g.n)
+    requires(hx.len == b.len)
+    requires(hy.len == b.len)
+    requires(x < g.n)
+    requires(y < g.n)
+    requires(g.ply < hx.len)
+    requires(g.n > 0u64)
+{
+    if g.over != 0u64 {
+        return REFUSED;
+    }
+    let color: u8 = to_move(g);
+    let idx: u64 = y * g.n + x;
+    if b[idx] != EMPTY {
+        return REFUSED;
+    }
+    b[idx] = color;
+    hx[g.ply] = x;
+    hy[g.ply] = y;
+    g.ply = g.ply +% 1u64;
+    if wins(b, g.n, x, y, color) {
+        if color == BLACK {
+            g.over = 1u64;
+            return BLACK_WON;
+        }
+        g.over = 2u64;
+        return WHITE_WON;
+    }
+    if g.ply == g.n *% g.n {
+        g.over = 3u64;
+        return DRAW;
+    }
+    return PLACED;
+}
+
+// Takes the last stone back. The game goes on afterwards, however it stood.
+fn undo(g: inout Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>) -> u64 effect(pure)
+    requires(b.len >= g.n * g.n)
+    requires(hx.len == b.len)
+    requires(hy.len == b.len)
+    requires(g.ply <= hx.len)
+    requires(g.n > 0u64)
+{
+    if g.ply < 1u64 {
+        return 1u64;
+    }
+    let i: u64 = g.ply - 1u64;
+    let x: u64 = hx[i];
+    let y: u64 = hy[i];
+    // The history holds cell coordinates; a value outside the board would be corruption.
+    if x >= g.n {
+        return 1u64;
+    }
+    if y >= g.n {
+        return 1u64;
+    }
+    b[y * g.n + x] = EMPTY;
+    g.ply = i;
+    g.over = 0u64;
+    return 0u64;
+}
+
+// What a line of `count` stones, the placed one included, with `open` open ends is worth.
+fn pattern(count: u64, open: u64) -> u64 effect(pure) {
+    if count >= WIN_LEN {
+        return 100000u64;
+    }
+    if count == 4u64 {
+        if open == 2u64 {
+            return 10000u64;
+        }
+        if open == 1u64 {
+            return 1000u64;
+        }
+        return 0u64;
+    }
+    if count == 3u64 {
+        if open == 2u64 {
+            return 500u64;
+        }
+        if open == 1u64 {
+            return 50u64;
+        }
+        return 0u64;
+    }
+    if count == 2u64 {
+        if open == 2u64 {
+            return 100u64;
+        }
+        if open == 1u64 {
+            return 10u64;
+        }
+        return 0u64;
+    }
+    if open == 2u64 {
+        return 5u64;
+    }
+    if open == 1u64 {
+        return 1u64;
+    }
+    return 0u64;
+}
+
+// The worth of a stone of `color` on (x, y) along one axis.
+fn axis_value(b: Slice<u8>, n: u64, x: u64, y: u64, dx: u64, dy: u64, color: u8) -> u64 effect(pure)
+    requires(b.len >= n * n)
+    requires(x < n)
+    requires(y < n)
+    requires(dx < 3u64)
+    requires(dy < 3u64)
+    requires(n > 0u64)
+{
+    let mut o1: u64 = 0u64;
+    let mut o2: u64 = 0u64;
+    let a: u64 = scan(b, n, x, y, dx, dy, color, o1);
+    let c: u64 = scan(b, n, x, y, opposite(dx), opposite(dy), color, o2);
+    return pattern(a +% c +% 1u64, o1 +% o2);
+}
+
+// The worth of a stone of `color` on (x, y): the four axes added.
+fn worth(b: Slice<u8>, n: u64, x: u64, y: u64, color: u8) -> u64 effect(pure)
+    requires(b.len >= n * n)
+    requires(x < n)
+    requires(y < n)
+    requires(n > 0u64)
+{
+    let mut total: u64 = 0u64;
+    total = total +% axis_value(b, n, x, y, D_UP, D_NONE, color);
+    total = total +% axis_value(b, n, x, y, D_NONE, D_UP, color);
+    total = total +% axis_value(b, n, x, y, D_UP, D_UP, color);
+    total = total +% axis_value(b, n, x, y, D_UP, D_DOWN, color);
+    return total;
+}
+
+// The distance between two cells, as a positive number.
+fn apart(a: u64, c: u64) -> u64 effect(pure) {
+    if a >= c {
+        return a - c;
+    }
+    return c - a;
+}
+
+// How many cells, from the best by quick score down, are looked at with the other side's answer.
+const CANDIDATES: u64 = 6u64;
+
+// What a stone of the mover's on (x, y) is worth at a glance: four times what it gives
+// the mover, what it takes from the other side at three quarters, and a bias to the
+// centre. The attack counts for more than the block, four to three, so that a line of
+// one's own is extended before the other side's two is blocked: with the block worth
+// more, two such players only ever block each other, and every game is a draw.
+fn quick(b: Slice<u8>, n: u64, x: u64, y: u64, me: u8, foe: u8, half: u64) -> u64 effect(pure)
+    requires(b.len >= n * n)
+    requires(x < n)
+    requires(y < n)
+    requires(n > 0u64)
+{
+    let attack: u64 = worth(b, n, x, y, me);
+    let defend: u64 = worth(b, n, x, y, foe);
+    let dx: u64 = apart(x, half);
+    let dy: u64 = apart(y, half);
+    let centre: u64 = n *% n -% (dx *% dx +% dy *% dy);
+    return (attack *% 4u64) +% (defend *% 3u64) / 4u64 +% centre;
+}
+
+// `worth` for cell `i` of the board, which may be past the board: 0 then.
+fn worth_at(b: Slice<u8>, n: u64, i: u64, color: u8) -> u64 effect(pure)
+    requires(b.len >= n * n)
+    requires(n > 0u64)
+{
+    let y: u64 = i / n;
+    let x: u64 = i -% (y *% n);
+    if y >= n {
+        return 0u64;
+    }
+    if x >= n {
+        return 0u64;
+    }
+    return worth(b, n, x, y, color);
+}
+
+// `quick` for cell `i` of the board, which may be past the board: 0 then.
+fn quick_at(b: Slice<u8>, n: u64, i: u64, me: u8, foe: u8, half: u64) -> u64 effect(pure)
+    requires(b.len >= n * n)
+    requires(n > 0u64)
+{
+    let y: u64 = i / n;
+    let x: u64 = i -% (y *% n);
+    if y >= n {
+        return 0u64;
+    }
+    if x >= n {
+        return 0u64;
+    }
+    return quick(b, n, x, y, me, foe, half);
+}
+
+// Whether cell `i`, scored `s`, may be the next candidate: it comes after the candidate
+// found last, by score and then by index. A function, so that the search loop stays flat.
+fn comes_after(have_prev: bool, s: u64, prev_score: u64, prev_index: u64, i: u64) -> bool effect(pure) {
+    if !have_prev {
+        return true;
+    }
+    if s < prev_score {
+        return true;
+    }
+    if s == prev_score {
+        if i > prev_index {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether cell `i`, scored `s`, beats the candidate `c` so far, NONE when there is none.
+fn beats(c: u64, c_score: u64, s: u64) -> bool effect(pure) {
+    if c == NONE {
+        return true;
+    }
+    return s > c_score;
+}
+
+// What the stone of the mover on cell `c`, scored `c_score`, comes to with the other
+// side's answer: 1000000 when it wins at once, otherwise the score less the best that
+// the other side could then do for its own lines, which is what a block is worth
+// whatever it costs the mover. The stone is put down on the board for the moment and
+// taken again.
+fn look(b: inout MutSlice<u8>, n: u64, c: u64, c_score: u64, me: u8, foe: u8) -> u64 effect(pure)
+    requires(b.len >= n * n)
+    requires(c < b.len)
+    requires(n > 0u64)
+{
+    let y: u64 = c / n;
+    let x: u64 = c -% (y *% n);
+    if x >= n {
+        return c_score +% 200000u64;
+    }
+    if y >= n {
+        return c_score +% 200000u64;
+    }
+    if b[c] != EMPTY {
+        return c_score +% 200000u64;
+    }
+    b[c] = me;
+    let mut value: u64 = 1000000u64;
+    if !wins(b, n, x, y, me) {
+        // The other side's best answer for its own lines.
+        let cells: u64 = n *% n;
+        let mut reply: u64 = 0u64;
+        for j in 0..cells {
+            if j < b.len {
+                if b[j] == EMPTY {
+                    let s2: u64 = worth_at(b, n, j, foe);
+                    if s2 > reply {
+                        reply = s2;
+                    }
+                }
+            }
+        }
+        value = (c_score +% 200000u64) -% reply;
+    }
+    b[c] = EMPTY;
+    return value;
+}
+
+// The heuristic player's move for the colour to move: the cell as y * n + x, NONE on a
+// full board. Two plies. The CANDIDATES best empty cells by `quick` are each looked at
+// once more with `look`; the best of those by what it comes to wins.
+fn best_move(g: Game, b: inout MutSlice<u8>) -> u64 effect(pure)
+    requires(b.len >= g.n * g.n)
+    requires(g.n > 0u64)
+{
+    let me: u8 = to_move(g);
+    let foe: u8 = other(me);
+    let half: u64 = g.n / 2u64;
+    let cells: u64 = g.n *% g.n;
+    // The candidate found last, NONE before the first.
+    let mut prev_score: u64 = 0u64;
+    let mut prev_index: u64 = 0u64;
+    let mut have_prev: bool = false;
+    let mut best: u64 = NONE;
+    let mut best_value: u64 = 0u64;
+    let mut pass: u64 = 0u64;
+    while pass < CANDIDATES {
+        // The next best empty cell by score, ties by index.
+        let mut c: u64 = NONE;
+        let mut c_score: u64 = 0u64;
+        for i in 0..cells {
+            if i < b.len {
+                if b[i] == EMPTY {
+                    let s: u64 = quick_at(b, g.n, i, me, foe, half);
+                    if comes_after(have_prev, s, prev_score, prev_index, i) {
+                        if beats(c, c_score, s) {
+                            c = i;
+                            c_score = s;
+                        }
+                    }
+                }
+            }
+        }
+        if c == NONE {
+            break;
+        }
+        if c >= b.len {
+            break;
+        }
+        let value: u64 = look(b, g.n, c, c_score, me, foe);
+        // `best_value` starts at 0 and every value is above it, so the first candidate
+        // wins through the same comparison.
+        if value > best_value {
+            best = c;
+            best_value = value;
+        }
+        prev_score = c_score;
+        prev_index = c;
+        have_prev = true;
+        pass = pass +% 1u64;
+    }
+    return best;
+}
+
+// The k-th empty cell in reading order, NONE when there are fewer: an opening move for
+// the simulation, so that its games differ.
+fn kth_empty(b: Slice<u8>, g: Game, k: u64) -> u64 effect(pure)
+    requires(b.len >= g.n * g.n)
+    requires(g.n > 0u64)
+{
+    let mut seen: u64 = 0u64;
+    for i in 0..(g.n * g.n) {
+        if b[i] == EMPTY {
+            if seen == k {
+                return i;
+            }
+            seen = seen +% 1u64;
+        }
+    }
+    return NONE;
+}
+
+// ========================================================================= //
+// The messages: one line of text per datagram.
+//   HELLO           a guest knocking; the host answers WELCOME until it stops
+//   WELCOME <n>     the host: the board is n by n, the guest plays white
+//   MOVE <ply> <x> <y>   a stone, numbered from 1; repeated until ACKed
+//   ACK <ply>       the stone is on the board of the one who sends this
+//   AGAIN <ply>     the game that ended at <ply> should be played again
+//   BYE             the sender is leaving
+// ========================================================================= //
+
+const M_NONE: u64 = 0u64;
+const M_HELLO: u64 = 1u64;
+const M_WELCOME: u64 = 2u64;
+const M_MOVE: u64 = 3u64;
+const M_ACK: u64 = 4u64;
+const M_AGAIN: u64 = 5u64;
+const M_BYE: u64 = 6u64;
+const M_KEY: u64 = 7u64;
+const M_OK: u64 = 8u64;
+
+// A message. `a`, `b`, `c` are its numbers, NONE where it has none.
+struct Msg {
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+// Where a word is.
+struct Span {
+    start: u64,
+    len: u64,
+}
+
+// Appends `text` at `pos`, stopping at the end of `buf`. Returns where the next text goes.
+// The buffer is by value, as everywhere in this file where text is written: a by-value
+// MutSlice can be written through, and a contract may name it, unlike an `inout` one.
+fn put_text(buf: MutSlice<u8>, pos: u64, text: Slice<u8>) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    ensures(result <= buf.len)
+{
+    let mut i: u64 = 0u64;
+    let mut at: u64 = pos;
+    while i < text.len {
+        if at >= buf.len {
+            return buf.len;
+        }
+        buf[at] = text[i];
+        at = at +% 1u64;
+        i = i +% 1u64;
+    }
+    // The loop over, `at` is not known to be within the buffer: it is checked again.
+    if at > buf.len {
+        return buf.len;
+    }
+    return at;
+}
+
+// Appends `v` in decimal, like `put_text`.
+fn put_u64(buf: MutSlice<u8>, pos: u64, v: u64) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    ensures(result <= buf.len)
+{
+    let mut at: u64 = pos;
+    // The largest power of ten that is not above `v`; for 0 it is 1, so 0 prints as "0".
+    let mut pw: u64 = 1u64;
+    let lim: u64 = v / 10u64;
+    while pw <= lim {
+        pw = pw *% 10u64;
+    }
+    let mut rem: u64 = v;
+    while pw > 0u64 {
+        let d: u64 = rem / pw;
+        if at >= buf.len {
+            return buf.len;
+        }
+        buf[at] = (b'0' as u64 +% d) as u8;
+        at = at +% 1u64;
+        rem = rem -% (d *% pw);
+        pw = pw / 10u64;
+    }
+    // The loop over, `at` is not known to be within the buffer: it is checked again.
+    if at > buf.len {
+        return buf.len;
+    }
+    return at;
+}
+
+fn enc_hello(buf: MutSlice<u8>) -> u64 effect(pure)
+    ensures(result <= buf.len)
+{
+    return put_text(buf, 0u64, "HELLO");
+}
+
+// `WELCOME <n> <our public key>`: in the clear, with the board size.
+fn enc_welcome(buf: MutSlice<u8>, n: u64, sec: Sec) -> u64 effect(pure)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(result <= buf.len)
+{
+    let p: u64 = put_text(buf, 0u64, "WELCOME ");
+    let p2: u64 = put_u64(buf, p, n);
+    let p3: u64 = put_text(buf, p2, " ");
+    if p3 + 2u64 * KEY_BYTES > buf.len {
+        return buf.len;
+    }
+    if !put_pub_hex(buf, p3, sec) {
+        return p3;
+    }
+    return p3 + 2u64 * KEY_BYTES;
+}
+
+// `KEY <our public key>`: in the clear, the guest's answer to the welcome.
+fn enc_key(buf: MutSlice<u8>, sec: Sec) -> u64 effect(pure)
+    requires(buf.len >= 4u64 + 2u64 * KEY_BYTES)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(result <= buf.len)
+{
+    if !put_pub_hex(buf, 4u64, sec) {
+        return 0u64;
+    }
+    put_text(buf, 0u64, "KEY ");
+    return 4u64 + 2u64 * KEY_BYTES;
+}
+
+// `OK`: sealed, the host's confirmation that the keys work, and the guest's back.
+fn enc_ok(buf: MutSlice<u8>) -> u64 effect(pure)
+    ensures(result <= buf.len)
+{
+    return put_text(buf, 0u64, "OK");
+}
+
+fn enc_move(buf: MutSlice<u8>, ply: u64, x: u64, y: u64) -> u64 effect(pure)
+    ensures(result <= buf.len)
+{
+    let p: u64 = put_text(buf, 0u64, "MOVE ");
+    let p2: u64 = put_u64(buf, p, ply);
+    let p3: u64 = put_text(buf, p2, " ");
+    let p4: u64 = put_u64(buf, p3, x);
+    let p5: u64 = put_text(buf, p4, " ");
+    return put_u64(buf, p5, y);
+}
+
+fn enc_ack(buf: MutSlice<u8>, ply: u64) -> u64 effect(pure)
+    ensures(result <= buf.len)
+{
+    let p: u64 = put_text(buf, 0u64, "ACK ");
+    return put_u64(buf, p, ply);
+}
+
+fn enc_again(buf: MutSlice<u8>, ply: u64) -> u64 effect(pure)
+    ensures(result <= buf.len)
+{
+    let p: u64 = put_text(buf, 0u64, "AGAIN ");
+    return put_u64(buf, p, ply);
+}
+
+fn enc_bye(buf: MutSlice<u8>) -> u64 effect(pure)
+    ensures(result <= buf.len)
+{
+    return put_text(buf, 0u64, "BYE");
+}
+
+// What separates words in a datagram.
+fn is_sep(c: u8) -> bool effect(pure) {
+    return c == b' ' || c == b'\n' || c == b'\r' || c == b'\t';
+}
+
+// The `k`-th word of `buf[0..len]`. Its length is 0 when there is none.
+fn word(buf: Slice<u8>, len: u64, k: u64) -> Span effect(pure)
+    requires(buf.len >= len)
+{
+    let mut i: u64 = 0u64;
+    let mut n: u64 = 0u64;
+    // Up to where word `k` starts.
+    while i < len {
+        if !is_sep(buf[i]) {
+            if n == k {
+                break;
+            }
+            while i < len {
+                if is_sep(buf[i]) {
+                    break;
+                }
+                i = i +% 1u64;
+            }
+            n = n +% 1u64;
+        } else {
+            i = i +% 1u64;
+        }
+    }
+    if i >= len {
+        return Span { start: 0u64, len: 0u64 };
+    }
+    let start: u64 = i;
+    let mut size: u64 = 0u64;
+    while i < len {
+        if is_sep(buf[i]) {
+            break;
+        }
+        i = i +% 1u64;
+        size = size +% 1u64;
+    }
+    // The loop over, `i` is not known to be within `len`: the word is checked again.
+    if start > len {
+        return Span { start: 0u64, len: 0u64 };
+    }
+    if size > len - start {
+        return Span { start: 0u64, len: 0u64 };
+    }
+    return Span { start: start, len: size };
+}
+
+// The number in word `w`, NONE when it is not a decimal number of at most nine digits.
+// The bytes are read one by one behind a guard, not through a sub-slice: where a word
+// ends is the sum of two numbers, and the checker cannot bound a slice by that.
+fn word_value(buf: Slice<u8>, len: u64, w: Span) -> u64 effect(pure)
+    requires(buf.len >= len)
+{
+    if w.len == 0u64 {
+        return NONE;
+    }
+    if w.len > 9u64 {
+        return NONE;
+    }
+    let mut at: u64 = w.start;
+    let mut k: u64 = 0u64;
+    let mut acc: u64 = 0u64;
+    while k < w.len {
+        if at >= len {
+            return NONE;
+        }
+        let c: u8 = buf[at];
+        if c < b'0' {
+            return NONE;
+        }
+        if c > b'9' {
+            return NONE;
+        }
+        acc = acc *% 10u64 +% ((c -% b'0') as u64);
+        at = at +% 1u64;
+        k = k +% 1u64;
+    }
+    return acc;
+}
+
+// The `k`-th word as a number, NONE when it is not a number.
+fn word_num(buf: Slice<u8>, len: u64, k: u64) -> u64 effect(pure)
+    requires(buf.len >= len)
+{
+    let w: Span = word(buf, len, k);
+    return word_value(buf, len, w);
+}
+
+// Whether word `w` spells `text`.
+fn word_is(buf: Slice<u8>, len: u64, w: Span, text: Slice<u8>) -> bool effect(pure)
+    requires(buf.len >= len)
+{
+    if w.len != text.len {
+        return false;
+    }
+    let mut at: u64 = w.start;
+    let mut k: u64 = 0u64;
+    while k < w.len {
+        if at >= len {
+            return false;
+        }
+        if buf[at] != text[k] {
+            return false;
+        }
+        at = at +% 1u64;
+        k = k +% 1u64;
+    }
+    return true;
+}
+
+// What a datagram says. A line that is not one of the messages is M_NONE.
+fn parse(buf: Slice<u8>, len: u64) -> Msg effect(pure)
+    requires(buf.len >= len)
+{
+    let w: Span = word(buf, len, 0u64);
+    if word_is(buf, len, w, "HELLO") {
+        return Msg { kind: M_HELLO, a: NONE, b: NONE, c: NONE };
+    }
+    if word_is(buf, len, w, "WELCOME") {
+        return Msg { kind: M_WELCOME, a: word_num(buf, len, 1u64), b: NONE, c: NONE };
+    }
+    if word_is(buf, len, w, "MOVE") {
+        return Msg { kind: M_MOVE, a: word_num(buf, len, 1u64), b: word_num(buf, len, 2u64), c: word_num(buf, len, 3u64) };
+    }
+    if word_is(buf, len, w, "ACK") {
+        return Msg { kind: M_ACK, a: word_num(buf, len, 1u64), b: NONE, c: NONE };
+    }
+    if word_is(buf, len, w, "AGAIN") {
+        return Msg { kind: M_AGAIN, a: word_num(buf, len, 1u64), b: NONE, c: NONE };
+    }
+    if word_is(buf, len, w, "BYE") {
+        return Msg { kind: M_BYE, a: NONE, b: NONE, c: NONE };
+    }
+    if word_is(buf, len, w, "KEY") {
+        return Msg { kind: M_KEY, a: NONE, b: NONE, c: NONE };
+    }
+    if word_is(buf, len, w, "OK") {
+        return Msg { kind: M_OK, a: NONE, b: NONE, c: NONE };
+    }
+    return Msg { kind: M_NONE, a: NONE, b: NONE, c: NONE };
+}
+
+// ========================================================================= //
+// An encrypted channel. Each side draws a secret and publishes X25519 of it; both
+// then derive the same two traffic keys from the two public keys and the shared
+// secret (HKDF-SHA256). From then on every datagram is sealed with
+// ChaCha20-Poly1305 under a sequence number that is used once per key: whoever
+// listens cannot read the game, whoever lacks the keys cannot forge a datagram,
+// and an old datagram played back is dropped. What it does not do is tell who is
+// at the other end: a machine in between could run a channel to each side. The
+// pairing code, the same on both screens, is for the players to compare by voice.
+// Pure: the secret comes from the caller.
+// ========================================================================= //
+
+// The key material, in one slice: our secret and public key, the other side's
+// public key, the key we send with and the one we receive with, then room for the
+// shared secret, its extract, the salt, the pairing code and a nonce.
+const KEY_BYTES: u64 = 32u64;
+const K_SECRET: u64 = 0u64;
+const K_PUBLIC: u64 = 32u64;
+const K_PEER: u64 = 64u64;
+const K_SEND: u64 = 96u64;
+const K_RECV: u64 = 128u64;
+const K_SHARED: u64 = 160u64;
+const K_PRK: u64 = 192u64;
+const K_SALT: u64 = 224u64;
+const K_PAIR: u64 = 288u64;
+const K_NONCE: u64 = 292u64;
+const KEYS_LEN: u64 = 304u64;
+
+// A sealed datagram: the mark, the sender's sequence number (8 bytes, big-endian),
+// the ciphertext, and a 16-byte tag over the mark, the number and the ciphertext.
+const SEALED: u8 = 0x53u8;
+const HDR_LEN: u64 = 9u64;
+const MAC_LEN: u64 = 16u64;
+
+// A datagram further behind the newest one than this is a replay and is dropped;
+// the few behind it are handed on, since a stone sent again must be answered again.
+const SEQ_WINDOW: u64 = 64u64;
+
+// What a side keeps for the channel. `ready` is 1 once the traffic keys exist;
+// `tx_seq` is the number of the next datagram we seal, `rx_next` one past the
+// newest we have opened.
+struct Sec {
+    keys: MutSlice<u8>,
+    tx_seq: u64,
+    rx_next: u64,
+    ready: u64,
+}
+
+fn sec_new(keys: MutSlice<u8>) -> Sec effect(pure)
+    requires(keys.len >= KEYS_LEN)
+    ensures(result.keys.len >= KEYS_LEN)
+{
+    return Sec { keys: keys, tx_seq: 0u64, rx_next: 0u64, ready: 0u64 };
+}
+
+// Our key pair from a secret of `KEY_BYTES` bytes, which the caller draws at random.
+fn sec_setup(sec: inout Sec, secret: Slice<u8>) -> void effect(pure)
+    requires(secret.len >= KEY_BYTES)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    for i in 0..KEY_BYTES {
+        sec.keys[K_SECRET + i] = secret[i];
+    }
+    crypto_x25519::x25519_public(sec.keys, K_SECRET, sec.keys, K_PUBLIC);
+}
+
+// The traffic keys, once the other side's public key is in place (see
+// `parse_pub_hex`). The salt is the host's public key then the guest's, in that
+// order on both sides, so that they agree; we send with "host to guest" as the
+// host and with "guest to host" as the guest. False when the other key is no good,
+// which leaves the channel not ready.
+fn sec_pair(sec: inout Sec, role: u64) -> bool effect(pure)
+    requires(role <= ROLE_GUEST)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    for i in 0..KEY_BYTES {
+        if role == ROLE_HOST {
+            sec.keys[K_SALT + i] = sec.keys[K_PUBLIC + i];
+            sec.keys[K_SALT + KEY_BYTES + i] = sec.keys[K_PEER + i];
+        } else {
+            sec.keys[K_SALT + i] = sec.keys[K_PEER + i];
+            sec.keys[K_SALT + KEY_BYTES + i] = sec.keys[K_PUBLIC + i];
+        }
+    }
+    crypto_x25519::x25519(sec.keys, K_SECRET, sec.keys, K_PEER, sec.keys, K_SHARED);
+    // An all-zero secret means the other key is a point of small order.
+    let mut zero: bool = true;
+    for i in 0..KEY_BYTES {
+        if sec.keys[K_SHARED + i] != 0u8 {
+            zero = false;
+        }
+    }
+    if zero {
+        return false;
+    }
+    crypto_sha256::hkdf_extract(sec.keys, K_SALT, KEY_BYTES +% KEY_BYTES, sec.keys, K_SHARED, KEY_BYTES, sec.keys, K_PRK);
+    let to_guest: Slice<u8> = "gomoku host to guest";
+    let to_host: Slice<u8> = "gomoku guest to host";
+    if role == ROLE_HOST {
+        crypto_sha256::hkdf_expand(sec.keys, K_PRK, to_guest, 0u64, to_guest.len, sec.keys, K_SEND, KEY_BYTES);
+        crypto_sha256::hkdf_expand(sec.keys, K_PRK, to_host, 0u64, to_host.len, sec.keys, K_RECV, KEY_BYTES);
+    } else {
+        crypto_sha256::hkdf_expand(sec.keys, K_PRK, to_host, 0u64, to_host.len, sec.keys, K_SEND, KEY_BYTES);
+        crypto_sha256::hkdf_expand(sec.keys, K_PRK, to_guest, 0u64, to_guest.len, sec.keys, K_RECV, KEY_BYTES);
+    }
+    let pairing: Slice<u8> = "gomoku pairing";
+    crypto_sha256::hkdf_expand(sec.keys, K_PRK, pairing, 0u64, pairing.len, sec.keys, K_PAIR, 4u64);
+    sec.ready = 1u64;
+    return true;
+}
+
+// The pairing code: four bytes from the extract, the same on both screens.
+fn sec_code(sec: Sec) -> u64 effect(pure)
+    requires(sec.keys.len >= KEYS_LEN)
+{
+    let mut v: u64 = 0u64;
+    for i in 0..4u64 {
+        v = (v << 8u64) | (sec.keys[K_PAIR + i] as u64);
+    }
+    return v;
+}
+
+// Eight bytes, big-endian.
+fn put_be64(buf: MutSlice<u8>, at: u64, v: u64) -> void effect(pure)
+    requires(at + 8u64 <= buf.len)
+{
+    for i in 0..8u64 {
+        buf[at + i] = ((v >> ((7u64 - i) * 8u64)) & 0xFFu64) as u8;
+    }
+}
+
+fn be64_at(buf: Slice<u8>, at: u64) -> u64 effect(pure)
+    requires(at + 8u64 <= buf.len)
+{
+    let mut v: u64 = 0u64;
+    for i in 0..8u64 {
+        v = (v << 8u64) | (buf[at + i] as u64);
+    }
+    return v;
+}
+
+fn copy_bytes(dst: MutSlice<u8>, src: Slice<u8>, n: u64) -> void effect(pure)
+    requires(n <= dst.len)
+    requires(n <= src.len)
+{
+    for i in 0..n {
+        dst[i] = src[i];
+    }
+}
+
+// The nonce of sequence number `seq`: four zero bytes, then the number.
+fn put_nonce(sec: inout Sec, seq: u64) -> void effect(pure)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    for i in 0..4u64 {
+        sec.keys[K_NONCE + i] = 0u8;
+    }
+    put_be64(sec.keys, K_NONCE + 4u64, seq);
+}
+
+// Seals `pt_len` bytes of `pt` into `out`: the mark, our next sequence number, the
+// ciphertext and its tag. Returns the datagram's length, 0 when the channel is not
+// ready or it does not fit. The number is spent on this one datagram: two datagrams
+// under one nonce would give the key away.
+fn seal(sec: inout Sec, pt: Slice<u8>, pt_len: u64, out: MutSlice<u8>) -> u64 effect(pure)
+    requires(pt.len >= pt_len)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(result <= out.len)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    if sec.ready == 0u64 {
+        return 0u64;
+    }
+    if out.len < HDR_LEN +% MAC_LEN {
+        return 0u64;
+    }
+    let room: u64 = out.len - (HDR_LEN +% MAC_LEN);
+    if pt_len > room {
+        return 0u64;
+    }
+    let seq: u64 = sec.tx_seq;
+    out[0] = SEALED;
+    put_be64(out, 1u64, seq);
+    put_nonce(sec, seq);
+    crypto_chacha::chacha20_poly1305_seal(sec.keys, K_SEND, sec.keys, K_NONCE, out, 0u64, HDR_LEN,
+                                          pt, 0u64, pt_len, out, HDR_LEN, out, HDR_LEN +% pt_len);
+    sec.tx_seq = seq +% 1u64;
+    return HDR_LEN +% pt_len +% MAC_LEN;
+}
+
+// Opens a sealed datagram of `len` bytes into `out`. Returns the length of what was
+// sealed, 0 when the datagram is not for this channel: not sealed, tampered with,
+// under another key, or a replay from further back than SEQ_WINDOW.
+fn unseal(sec: inout Sec, wire: Slice<u8>, len: u64, out: MutSlice<u8>) -> u64 effect(pure)
+    requires(wire.len >= len)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(result <= out.len)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    if len <= HDR_LEN +% MAC_LEN {
+        return 0u64;
+    }
+    if wire[0] != SEALED {
+        return 0u64;
+    }
+    if sec.ready == 0u64 {
+        return 0u64;
+    }
+    let ct_len: u64 = len - (HDR_LEN +% MAC_LEN);
+    if ct_len > out.len {
+        return 0u64;
+    }
+    let seq: u64 = be64_at(wire, 1u64);
+    if seq < sec.rx_next {
+        if sec.rx_next - seq > SEQ_WINDOW {
+            return 0u64;
+        }
+    }
+    put_nonce(sec, seq);
+    let ok: bool = crypto_chacha::chacha20_poly1305_open(sec.keys, K_RECV, sec.keys, K_NONCE, wire, 0u64, HDR_LEN,
+                                                         wire, HDR_LEN, ct_len, wire, HDR_LEN +% ct_len, out, 0u64);
+    if !ok {
+        return 0u64;
+    }
+    if seq >= sec.rx_next {
+        sec.rx_next = seq +% 1u64;
+    }
+    return ct_len;
+}
+
+fn hex_char(v: u64) -> u8 effect(pure)
+    requires(v < 16u64)
+{
+    if v < 10u64 {
+        return (b'0' as u64 + v) as u8;
+    }
+    return (b'a' as u64 - 10u64 + v) as u8;
+}
+
+// The value of a hex digit, NONE for any other byte.
+fn hex_value(c: u8) -> u64 effect(pure) {
+    if c >= b'0' && c <= b'9' {
+        return (c - b'0') as u64;
+    }
+    if c >= b'a' && c <= b'f' {
+        return (c - b'a' + 10u8) as u64;
+    }
+    if c >= b'A' && c <= b'F' {
+        return (c - b'A' + 10u8) as u64;
+    }
+    return NONE;
+}
+
+// Our public key as 64 lowercase hex digits, at `at`.
+fn put_pub_hex(buf: MutSlice<u8>, at: u64, sec: Sec) -> bool effect(pure)
+    requires(at + 2u64 * KEY_BYTES <= buf.len)
+    requires(sec.keys.len >= KEYS_LEN)
+{
+    for i in 0..KEY_BYTES {
+        let k: u64 = sec.keys[K_PUBLIC + i] as u64;
+        buf[at + 2u64 * i] = hex_char(k >> 4u64);
+        buf[at + 2u64 * i + 1u64] = hex_char(k & 15u64);
+    }
+    return true;
+}
+
+// The 64 hex digits of word `k`, as the other side's public key. False when that word
+// is not 64 hex digits.
+fn parse_pub_hex(buf: Slice<u8>, len: u64, k: u64, keys: MutSlice<u8>, off: u64) -> bool effect(pure)
+    requires(buf.len >= len)
+    requires(off + KEY_BYTES <= keys.len)
+{
+    let w: Span = word(buf, len, k);
+    if w.len != 2u64 * KEY_BYTES {
+        return false;
+    }
+    for i in 0..KEY_BYTES {
+        let at: u64 = w.start +% 2u64 * i;
+        // The word lies within `len`, but that is not something the checker knows.
+        if at >= len {
+            return false;
+        }
+        if at + 1u64 >= len {
+            return false;
+        }
+        let hi: u64 = hex_value(buf[at]);
+        let lo: u64 = hex_value(buf[at + 1u64]);
+        if hi == NONE {
+            return false;
+        }
+        if lo == NONE {
+            return false;
+        }
+        keys[off + i] = (hi *% 16u64 +% lo) as u8;
+    }
+    return true;
+}
+
+// ========================================================================= //
+// A network game: what the two sides remember between datagrams.
+// The host plays black and moves first; the guest plays white.
+// ========================================================================= //
+
+const ROLE_HOST: u64 = 0u64;
+const ROLE_GUEST: u64 = 1u64;
+
+// What handling a datagram led to, as bits.
+const EV_MOVE: u64 = 1u64;
+const EV_LINKED: u64 = 2u64;
+const EV_RESET: u64 = 4u64;
+const EV_BYE: u64 = 8u64;
+
+// How often a stone is sent again until it is acknowledged, and after how many tries
+// the other side is given up.
+const TRIES_MAX: u64 = 100u64;
+
+struct Net {
+    role: u64,
+    linked: u64,
+    peer: u64,
+    out_ply: u64,
+    out_x: u64,
+    out_y: u64,
+    tries: u64,
+    again_local: u64,
+    again_remote: u64,
+    left: u64,
+}
+
+fn net_new(role: u64, peer: u64) -> Net effect(pure) {
+    return Net { role: role, linked: 0u64, peer: peer, out_ply: 0u64, out_x: 0u64, out_y: 0u64,
+                 tries: 0u64, again_local: 0u64, again_remote: 0u64, left: 0u64 };
+}
+
+// Whether the board size is one this build has.
+fn size_ok(n: u64) -> bool effect(pure) {
+    if n < MIN_N {
+        return false;
+    }
+    return n <= MAX_N;
+}
+
+// The colour this side plays.
+fn my_color(net: Net) -> u8 effect(pure) {
+    if net.role == ROLE_HOST {
+        return BLACK;
+    }
+    return WHITE;
+}
+
+// A stone of ours is on the board as move `ply`: send it until it is acknowledged.
+fn net_start_move(net: inout Net, ply: u64, x: u64, y: u64) -> void effect(pure) {
+    net.out_ply = ply;
+    net.out_x = x;
+    net.out_y = y;
+    net.tries = 0u64;
+}
+
+// Counts a sending of the stone in flight.
+fn net_sent(net: inout Net) -> void effect(pure) {
+    net.tries = net.tries +% 1u64;
+}
+
+// The stone in flight was acknowledged.
+fn net_acked(net: inout Net) -> void effect(pure) {
+    net.out_ply = 0u64;
+    net.tries = 0u64;
+}
+
+// We want another game after the one that ended at `ply`.
+fn net_ask_again(net: inout Net, ply: u64) -> void effect(pure) {
+    net.again_local = ply;
+}
+
+// Whether a stone is waiting for its acknowledgement, and the other side is not given up yet.
+fn net_in_flight(net: Net) -> bool effect(pure) {
+    if net.out_ply == 0u64 {
+        return false;
+    }
+    return net.tries < TRIES_MAX;
+}
+
+// Whether the other side has stopped answering a stone we keep sending.
+fn net_lost(net: Net) -> bool effect(pure) {
+    if net.out_ply == 0u64 {
+        return false;
+    }
+    return net.tries >= TRIES_MAX;
+}
+
+// Handles one datagram from `from`, applying what it carries to the game. Puts the
+// reply, if any, at the start of `out` and returns its length; `events` collects
+// what changed. The handshake goes in the clear: a knock is answered with the board
+// size and our public key, and the guest's public key makes our traffic keys. The
+// channel is linked by the first sealed datagram that opens (see `take_packet`);
+// what arrives here after that is what a sealed datagram carried.
+fn on_packet(sec: inout Sec, net: inout Net, g: inout Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>,
+             buf: Slice<u8>, len: u64, from: u64, out: inout MutSlice<u8>, events: inout u64) -> u64 effect(pure)
+    requires(b.len >= g.n * g.n)
+    requires(hx.len == b.len)
+    requires(hy.len == b.len)
+    requires(g.ply <= hx.len)
+    requires(buf.len >= len)
+    requires(g.n > 0u64)
+    requires(out.len >= 4u64 + 2u64 * KEY_BYTES)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(result <= out.len)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    if net.linked == 0u64 {
+        // Nobody to play with yet. The host takes the knock, then the guest's key; the
+        // guest takes the answer, and the board size with it.
+        if net.role == ROLE_HOST {
+            let m: Msg = parse(buf, len);
+            if m.kind == M_HELLO {
+                net.peer = from;
+                return enc_welcome(out, g.n, sec);
+            }
+            if m.kind == M_KEY {
+                if from != net.peer {
+                    return 0u64;
+                }
+                if sec.ready != 0u64 {
+                    return 0u64;
+                }
+                if !parse_pub_hex(buf, len, 1u64, sec.keys, K_PEER) {
+                    return 0u64;
+                }
+                let paired: bool = sec_pair(sec, ROLE_HOST);
+                return 0u64;
+            }
+            return 0u64;
+        }
+        let m2: Msg = parse(buf, len);
+        if m2.kind == M_WELCOME {
+            if size_ok(m2.a) {
+                net.peer = from;
+                g.n = m2.a;
+                if sec.ready == 0u64 {
+                    if parse_pub_hex(buf, len, 2u64, sec.keys, K_PEER) {
+                        let paired2: bool = sec_pair(sec, ROLE_GUEST);
+                    }
+                }
+                // Our public key goes back for as long as we are asked.
+                if sec.ready != 0u64 {
+                    return enc_key(out, sec);
+                }
+            }
+        }
+        return 0u64;
+    }
+    if from != net.peer {
+        return 0u64;
+    }
+    let m3: Msg = parse(buf, len);
+    if m3.kind == M_OK {
+        // The guest's answer to the host's sealed "OK" is the confirmation the host
+        // waits for; the host's own answer is nothing.
+        if net.role == ROLE_GUEST {
+            return enc_ok(out);
+        }
+        return 0u64;
+    }
+    if m3.kind == M_BYE {
+        net.left = 1u64;
+        events = events | EV_BYE;
+        return 0u64;
+    }
+    if m3.kind == M_ACK {
+        if m3.a == net.out_ply {
+            net_acked(net);
+        }
+        return 0u64;
+    }
+    if m3.kind == M_AGAIN {
+        if m3.a == g.ply {
+            if g.over != 0u64 {
+                net.again_remote = 1u64;
+                if net.again_local != 0u64 {
+                    reset(g, b);
+                    net.again_local = 0u64;
+                    net.again_remote = 0u64;
+                    net.out_ply = 0u64;
+                    net.tries = 0u64;
+                    events = events | EV_RESET;
+                }
+            }
+        }
+        return 0u64;
+    }
+    if m3.kind == M_MOVE {
+        if m3.a == 0u64 {
+            return 0u64;
+        }
+        // Acknowledged whether or not it is applied: a repeat of a stone already on the board.
+        let reply: u64 = enc_ack(out, m3.a);
+        if g.over != 0u64 {
+            return reply;
+        }
+        if m3.a != g.ply +% 1u64 {
+            return reply;
+        }
+        if m3.b >= g.n {
+            return reply;
+        }
+        if m3.c >= g.n {
+            return reply;
+        }
+        if g.ply >= hx.len {
+            return reply;
+        }
+        place(g, b, hx, hy, m3.b, m3.c);
+        events = events | EV_MOVE;
+        return reply;
+    }
+    return 0u64;
+}
+
+// ========================================================================= //
+// The same for a caller that does not keep track of the game's shape: the screen, whose
+// cursor and history values the checker cannot bound, and the tests. Each call of a
+// function that takes the game as `inout` would otherwise have to be preceded by one
+// guard per `requires`. These check them themselves, and refuse what does not fit.
+// ========================================================================= //
+
+fn try_place(g: inout Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>, x: u64, y: u64) -> u64 effect(pure) {
+    if g.n < MIN_N {
+        return REFUSED;
+    }
+    if g.n > MAX_N {
+        return REFUSED;
+    }
+    if g.n * g.n > b.len {
+        return REFUSED;
+    }
+    if hx.len != b.len {
+        return REFUSED;
+    }
+    if hy.len != b.len {
+        return REFUSED;
+    }
+    if x >= g.n {
+        return REFUSED;
+    }
+    if y >= g.n {
+        return REFUSED;
+    }
+    if g.ply >= hx.len {
+        return REFUSED;
+    }
+    return place(g, b, hx, hy, x, y);
+}
+
+fn try_undo(g: inout Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>) -> u64 effect(pure) {
+    if g.n < MIN_N {
+        return 1u64;
+    }
+    if g.n > MAX_N {
+        return 1u64;
+    }
+    if g.n * g.n > b.len {
+        return 1u64;
+    }
+    if hx.len != b.len {
+        return 1u64;
+    }
+    if hy.len != b.len {
+        return 1u64;
+    }
+    if g.ply > hx.len {
+        return 1u64;
+    }
+    return undo(g, b, hx, hy);
+}
+
+fn try_reset(g: inout Game, b: inout MutSlice<u8>) -> void effect(pure) {
+    if g.n < MIN_N {
+        return;
+    }
+    if g.n > MAX_N {
+        return;
+    }
+    if g.n * g.n > b.len {
+        return;
+    }
+    reset(g, b);
+}
+
+fn try_best(g: Game, b: inout MutSlice<u8>) -> u64 effect(pure) {
+    if g.n < MIN_N {
+        return NONE;
+    }
+    if g.n > MAX_N {
+        return NONE;
+    }
+    if g.n * g.n > b.len {
+        return NONE;
+    }
+    return best_move(g, b);
+}
+
+fn try_kth_empty(b: Slice<u8>, g: Game, k: u64) -> u64 effect(pure) {
+    if g.n < MIN_N {
+        return NONE;
+    }
+    if g.n > MAX_N {
+        return NONE;
+    }
+    if g.n * g.n > b.len {
+        return NONE;
+    }
+    return kth_empty(b, g, k);
+}
+
+// `on_packet` for the screen, which does not keep track of the shapes: a datagram
+// that cannot be handled is ignored. A sealed datagram is opened into `scratch`
+// first, and it links the channel: whatever opens under the other side's key shows
+// that they derived the same keys. Replies go out sealed once linked; the
+// handshake's datagrams go in the clear, and nothing in the clear is listened to
+// once linked.
+fn take_packet(sec: inout Sec, net: inout Net, g: inout Game, b: inout MutSlice<u8>, hx: inout MutSlice<u64>, hy: inout MutSlice<u64>,
+               buf: Slice<u8>, len: u64, from: u64, out: inout MutSlice<u8>, scratch: inout MutSlice<u8>, events: inout u64) -> u64 effect(pure)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(result <= out.len)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    if g.n < MIN_N {
+        return 0u64;
+    }
+    if g.n > MAX_N {
+        return 0u64;
+    }
+    if g.n * g.n > b.len {
+        return 0u64;
+    }
+    if hx.len != b.len {
+        return 0u64;
+    }
+    if hy.len != b.len {
+        return 0u64;
+    }
+    if g.ply > hx.len {
+        return 0u64;
+    }
+    // An empty datagram is nothing, and one longer than its buffer is not read.
+    if len == 0u64 || len > buf.len {
+        return 0u64;
+    }
+    if out.len < 4u64 + 2u64 * KEY_BYTES {
+        return 0u64;
+    }
+    if scratch.len < out.len {
+        return 0u64;
+    }
+    if buf[0] == SEALED {
+        if sec.ready == 0u64 {
+            return 0u64;
+        }
+        let plen: u64 = unseal(sec, buf, len, scratch);
+        if plen == 0u64 {
+            return 0u64;
+        }
+        if net.linked == 0u64 {
+            net.linked = 1u64;
+            events = events | EV_LINKED;
+        }
+        let reply: u64 = on_packet(sec, net, g, b, hx, hy, scratch, plen, from, out, events);
+        if reply == 0u64 {
+            return 0u64;
+        }
+        // Sealed: the text moves to `scratch`, the datagram is built in `out`.
+        copy_bytes(scratch, out, reply);
+        return seal(sec, scratch, reply, out);
+    }
+    if net.linked != 0u64 {
+        return 0u64;
+    }
+    return on_packet(sec, net, g, b, hx, hy, buf, len, from, out, events);
+}
+
+// ========================================================================= //
+// Tests. Checked, and through the guarded calls above: what they check is behaviour.
+// ========================================================================= //
+
+@test
+fn test_rules_and_undo() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(MAX_N * MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let mut g: Game = Game { n: 9u64, ply: 0u64, over: 0u64 };
+        try_reset(g, b);
+
+        // Black builds a row, white a column that stays one short.
+        if try_place(g, b, hx, hy, 2u64, 2u64) != PLACED { return 1u64; }
+        if try_place(g, b, hx, hy, 0u64, 0u64) != PLACED { return 2u64; }
+        if try_place(g, b, hx, hy, 3u64, 2u64) != PLACED { return 3u64; }
+        if try_place(g, b, hx, hy, 0u64, 1u64) != PLACED { return 4u64; }
+        if try_place(g, b, hx, hy, 4u64, 2u64) != PLACED { return 5u64; }
+        if try_place(g, b, hx, hy, 0u64, 2u64) != PLACED { return 6u64; }
+        // The same cell twice is refused.
+        if try_place(g, b, hx, hy, 4u64, 2u64) != REFUSED { return 7u64; }
+        if g.ply != 6u64 || g.over != 0u64 { return 8u64; }
+        if b[2u64 * 9u64 + 2u64] != BLACK || b[1u64 * 9u64 + 0u64] != WHITE { return 9u64; }
+        // Black's fourth in row 2, white's fourth in column 0, then black's fifth.
+        if try_place(g, b, hx, hy, 5u64, 2u64) != PLACED { return 10u64; }
+        if try_place(g, b, hx, hy, 0u64, 3u64) != PLACED { return 11u64; }
+        if try_place(g, b, hx, hy, 1u64, 2u64) != BLACK_WON { return 12u64; }
+        if g.over != 1u64 || g.ply != 9u64 { return 13u64; }
+        // Over is over.
+        if try_place(g, b, hx, hy, 0u64, 4u64) != REFUSED { return 14u64; }
+        // The winning stone taken back: the game goes on, and it is black's move again.
+        if try_undo(g, b, hx, hy) != 0u64 { return 15u64; }
+        if g.over != 0u64 || g.ply != 8u64 || b[2u64 * 9u64 + 1u64] != EMPTY { return 16u64; }
+        // Black looks away, white finishes its column of five.
+        if try_place(g, b, hx, hy, 8u64, 8u64) != PLACED { return 17u64; }
+        if try_place(g, b, hx, hy, 0u64, 4u64) != WHITE_WON { return 18u64; }
+        if g.over != 2u64 || g.ply != 10u64 { return 19u64; }
+
+        // A diagonal of five for black, then every stone taken back down to an empty board.
+        let mut g2: Game = Game { n: 9u64, ply: 0u64, over: 0u64 };
+        try_reset(g2, b);
+        if try_place(g2, b, hx, hy, 1u64, 7u64) != PLACED { return 20u64; }
+        if try_place(g2, b, hx, hy, 0u64, 0u64) != PLACED { return 21u64; }
+        if try_place(g2, b, hx, hy, 2u64, 6u64) != PLACED { return 22u64; }
+        if try_place(g2, b, hx, hy, 8u64, 0u64) != PLACED { return 23u64; }
+        if try_place(g2, b, hx, hy, 3u64, 5u64) != PLACED { return 24u64; }
+        if try_place(g2, b, hx, hy, 0u64, 8u64) != PLACED { return 25u64; }
+        if try_place(g2, b, hx, hy, 4u64, 4u64) != PLACED { return 26u64; }
+        if try_place(g2, b, hx, hy, 8u64, 8u64) != PLACED { return 27u64; }
+        if try_place(g2, b, hx, hy, 5u64, 3u64) != BLACK_WON { return 28u64; }
+        let mut k: u64 = 0u64;
+        while k < 9u64 {
+            if try_undo(g2, b, hx, hy) != 0u64 { return 29u64; }
+            k = k +% 1u64;
+        }
+        if g2.ply != 0u64 || g2.over != 0u64 { return 30u64; }
+        for i in 0..(9u64 * 9u64) {
+            if b[i] != EMPTY { return 31u64; }
+        }
+        // Nothing left to take back.
+        if try_undo(g2, b, hx, hy) == 0u64 { return 32u64; }
+        // A stone that is not on the board is not placed.
+        if try_place(g2, b, hx, hy, 9u64, 0u64) != REFUSED { return 33u64; }
+        if try_place(g2, b, hx, hy, 0u64, 9u64) != REFUSED { return 34u64; }
+        if g2.ply != 0u64 { return 35u64; }
+    }
+    return 0u64;
+}
+
+// A full 5 x 5 board with no five in a row: 13 crosses and 12 noughts, and a draw.
+//   X X O O X
+//   O O X X O
+//   X X O O X
+//   O O X X O
+//   X X O O X
+@verify(checked)
+@test
+fn test_a_full_board_without_a_line_is_a_draw() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(25u64);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(25u64);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(25u64);
+        let mut g: Game = Game { n: 5u64, ply: 0u64, over: 0u64 };
+        try_reset(g, b);
+        // The cells in the order they are filled: a cross, then a nought, and so on.
+        let crosses: Slice<u8> = "\x00\x00\x01\x00\x04\x00\x02\x01\x03\x01\x00\x02\x01\x02\x04\x02\x02\x03\x03\x03\x00\x04\x01\x04\x04\x04";
+        let noughts: Slice<u8> = "\x02\x00\x03\x00\x00\x01\x01\x01\x04\x01\x02\x02\x03\x02\x00\x03\x01\x03\x04\x03\x02\x04\x03\x04";
+        let mut i: u64 = 0u64;
+        while i < 12u64 {
+            if try_place(g, b, hx, hy, (crosses[i * 2u64]) as u64, (crosses[i * 2u64 + 1u64]) as u64) != PLACED { return 1u64; }
+            if try_place(g, b, hx, hy, (noughts[i * 2u64]) as u64, (noughts[i * 2u64 + 1u64]) as u64) != PLACED { return 2u64; }
+            i = i +% 1u64;
+        }
+        if g.ply != 24u64 || g.over != 0u64 { return 3u64; }
+        // The last cross fills the board without making a line: a draw.
+        if try_place(g, b, hx, hy, (crosses[24u64]) as u64, (crosses[25u64]) as u64) != DRAW { return 4u64; }
+        if g.over != 3u64 || g.ply != 25u64 { return 5u64; }
+        for y in 0..5u64 {
+            for x in 0..5u64 {
+                if b[y * 5u64 + x] == BLACK {
+                    if wins(b, 5u64, x, y, BLACK) { return 6u64; }
+                } else {
+                    if wins(b, 5u64, x, y, WHITE) { return 7u64; }
+                }
+            }
+        }
+        // Over is over, even on a draw.
+        if try_place(g, b, hx, hy, 4u64, 4u64) != REFUSED { return 8u64; }
+        // The board that is not one this build has is refused by the guarded calls.
+        g.n = 16u64;
+        if try_place(g, b, hx, hy, 0u64, 0u64) != REFUSED { return 9u64; }
+        if try_best(g, b) != NONE { return 10u64; }
+    }
+    return 0u64;
+}
+
+@verify(checked)
+@test
+fn test_the_heuristic_player() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let b: MutSlice<u8> = mem.alloc_slice::<u8>(MAX_N * MAX_N);
+        let hx: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let hy: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let mut g: Game = Game { n: 9u64, ply: 0u64, over: 0u64 };
+        try_reset(g, b);
+        // On an empty board: the centre.
+        if try_best(g, b) != 4u64 * 9u64 + 4u64 { return 1u64; }
+        // Black builds a row of four through the centre, open at both ends.
+        if try_place(g, b, hx, hy, 4u64, 4u64) != PLACED { return 2u64; }
+        if try_place(g, b, hx, hy, 0u64, 0u64) != PLACED { return 3u64; }
+        if try_place(g, b, hx, hy, 1u64, 4u64) != PLACED { return 4u64; }
+        if try_place(g, b, hx, hy, 8u64, 8u64) != PLACED { return 5u64; }
+        if try_place(g, b, hx, hy, 2u64, 4u64) != PLACED { return 6u64; }
+        if try_place(g, b, hx, hy, 8u64, 0u64) != PLACED { return 7u64; }
+        if try_place(g, b, hx, hy, 3u64, 4u64) != PLACED { return 8u64; }
+        // White to move, black one away from five in row 4: white takes an end away.
+        let block: u64 = try_best(g, b);
+        let mut open_end: u64 = NONE;
+        if block == 4u64 * 9u64 + 0u64 {
+            open_end = 4u64 * 9u64 + 5u64;
+        } else {
+            if block == 4u64 * 9u64 + 5u64 {
+                open_end = 4u64 * 9u64 + 0u64;
+            } else {
+                return 9u64;
+            }
+        }
+        // White does, and black takes the end that is left.
+        let block_y: u64 = block / 9u64;
+        let block_x: u64 = block - block_y * 9u64;
+        if try_place(g, b, hx, hy, block_x, block_y) != PLACED { return 10u64; }
+        if try_best(g, b) != open_end { return 11u64; }
+        let wy: u64 = open_end / 9u64;
+        let wx: u64 = open_end - wy * 9u64;
+        if try_place(g, b, hx, hy, wx, wy) != BLACK_WON { return 12u64; }
+        // A full board has no move.
+        let mut full: Game = Game { n: 5u64, ply: 25u64, over: 0u64 };
+        for i in 0..25u64 {
+            b[i] = BLACK;
+        }
+        if try_best(full, b) != NONE { return 13u64; }
+        // The k-th empty cell.
+        b[7u64] = EMPTY;
+        b[19u64] = EMPTY;
+        if kth_empty(b, full, 0u64) != 7u64 || kth_empty(b, full, 1u64) != 19u64 { return 14u64; }
+        if kth_empty(b, full, 2u64) != NONE { return 15u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_messages_round_trip() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(128u64);
+        let keys: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let sec: Sec = sec_new(keys);
+        let n: u64 = enc_move(buf, 7u64, 3u64, 12u64);
+        if n != 11u64 { return 1u64; }
+        if !word_is(buf, n, word(buf, n, 0u64), "MOVE") { return 2u64; }
+        let m: Msg = parse(buf, n);
+        if m.kind != M_MOVE || m.a != 7u64 || m.b != 3u64 || m.c != 12u64 { return 3u64; }
+        // "WELCOME 15 " then the public key as 64 hex digits.
+        let n2: u64 = enc_welcome(buf, 15u64, sec);
+        let m2: Msg = parse(buf, n2);
+        if n2 != 75u64 { return 4u64; }
+        if m2.kind != M_WELCOME || m2.a != 15u64 { return 5u64; }
+        if !word_is(buf, n2, word(buf, n2, 2u64), "0000000000000000000000000000000000000000000000000000000000000000") { return 6u64; }
+        let n3: u64 = enc_ack(buf, 234u64);
+        let m3: Msg = parse(buf, n3);
+        if m3.kind != M_ACK || m3.a != 234u64 { return 7u64; }
+        let n4: u64 = enc_again(buf, 9u64);
+        let m4: Msg = parse(buf, n4);
+        if m4.kind != M_AGAIN || m4.a != 9u64 { return 8u64; }
+        // Only the first `len` bytes are the datagram.
+        let n5: u64 = enc_hello(buf);
+        let m5: Msg = parse(buf, n5);
+        if m5.kind != M_HELLO { return 9u64; }
+        let m6: Msg = parse(buf, 3u64);
+        if m6.kind != M_NONE { return 10u64; }
+        let n6: u64 = enc_bye(buf);
+        let m7: Msg = parse(buf, n6);
+        if m7.kind != M_BYE { return 11u64; }
+        let m8: Msg = parse(buf, n5);
+        if m8.kind != M_NONE { return 12u64; }
+
+        // From text: not a message, a number missing, a number that is not one, too
+        // many digits, nothing.
+        let m9: Msg = parse("hello", 5u64);
+        if m9.kind != M_NONE { return 13u64; }
+        let m10: Msg = parse("MOVE 4 2", 8u64);
+        if m10.kind != M_MOVE || m10.a != 4u64 || m10.b != 2u64 || m10.c != NONE { return 14u64; }
+        let m11: Msg = parse("MOVE 4 x 2", 10u64);
+        if m11.kind != M_MOVE || m11.b != NONE { return 15u64; }
+        let m12: Msg = parse("  ACK   5  ", 11u64);
+        if m12.kind != M_ACK || m12.a != 5u64 { return 16u64; }
+        let m13: Msg = parse("ACK 1234567890", 14u64);
+        if m13.a != NONE { return 17u64; }
+        let m14: Msg = parse("", 0u64);
+        if m14.kind != M_NONE { return 18u64; }
+        let m15: Msg = parse("MOVE 18446744073709551615", 25u64);
+        if m15.kind != M_MOVE || m15.a != NONE { return 19u64; }
+        let m16: Msg = parse("KEY cfdac60312f2674778e8cb01118f6694c531ffdd4218cf21e04bd72af47b1526", 68u64);
+        if m16.kind != M_KEY { return 20u64; }
+        let m17: Msg = parse("OK", 2u64);
+        if m17.kind != M_OK { return 21u64; }
+        // Zero is one digit.
+        let n7: u64 = enc_move(buf, 0u64, 0u64, 0u64);
+        if n7 != 10u64 { return 22u64; }
+        let m18: Msg = parse(buf, n7);
+        if m18.kind != M_MOVE || m18.a != 0u64 || m18.b != 0u64 || m18.c != 0u64 { return 23u64; }
+        // A buffer too small cuts the message short rather than running past it.
+        let tiny: MutSlice<u8> = mem.alloc_slice::<u8>(6u64);
+        if enc_move(tiny, 7u64, 3u64, 12u64) != 6u64 { return 24u64; }
+        if enc_welcome(tiny, 123456789u64, sec) != 6u64 { return 25u64; }
+        if enc_ack(tiny, 0u64) != 5u64 { return 26u64; }
+    }
+    return 0u64;
+}
+
+// The secrets of the test pairs, from their seeds as a reference script draws them:
+// KEY_BYTES words of SplitMix64 seeded with the seed, the top byte of each.
+@verify(checked)
+fn seeded_bytes(seed: u64, out: MutSlice<u8>) -> void effect(pure) {
+    let mut mix: random::SplitMix64 = random::splitmix64_seed(seed);
+    for i in 0..KEY_BYTES {
+        out[i] = (random::splitmix64_next(mix) >> 56u64) as u8;
+    }
+}
+
+// Whether `out[0..n]` is `text`.
+@verify(checked)
+fn text_is(out: Slice<u8>, n: u64, text: Slice<u8>) -> bool effect(pure) {
+    if n != text.len {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i < n {
+        if out[i] != text[i] {
+            return false;
+        }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+// Whether the `text.len / 2` bytes at `off` spell `text`, lowercase hex.
+@verify(checked)
+fn is_hex(keys: Slice<u8>, off: u64, text: Slice<u8>) -> bool effect(pure) {
+    if text.len % 2u64 != 0u64 {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i < text.len {
+        let hi: u64 = hex_value(text[i]);
+        let lo: u64 = hex_value(text[i +% 1u64]);
+        if hi == NONE || lo == NONE {
+            return false;
+        }
+        if keys[off +% (i / 2u64)] != (hi *% 16u64 +% lo) as u8 {
+            return false;
+        }
+        i = i +% 2u64;
+    }
+    return true;
+}
+
+// Copies `n` bytes from `src[soff..]` to `dst[doff..]`.
+@verify(checked)
+fn copy_at(dst: MutSlice<u8>, doff: u64, src: Slice<u8>, soff: u64, n: u64) -> void effect(pure) {
+    for i in 0..n {
+        dst[doff +% i] = src[soff +% i];
+    }
+}
+
+// The keys and the sealed datagrams against a reference (Python, from the RFC
+// definitions): the public keys, the two traffic keys, the pairing code, and what
+// each side sends for a given text under a given sequence number. Then what is
+// refused: another key, a changed byte, a replay, too little room, a key that is
+// no good.
+@verify(checked)
+@test
+fn test_the_encrypted_channel() -> u64 effect(pure) {
+    arena mem(8192u64) {
+        let kh: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let kg: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let kb: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let sh: MutSlice<u8> = mem.alloc_slice::<u8>(KEY_BYTES);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(KEY_BYTES);
+        let pt: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let wire: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let got: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let tiny: MutSlice<u8> = mem.alloc_slice::<u8>(20u64);
+        let kept: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        seeded_bytes(0x1111222233334444u64, sh);
+        seeded_bytes(0x5555666677778888u64, sg);
+        let mut host: Sec = sec_new(kh);
+        let mut guest: Sec = sec_new(kg);
+        sec_setup(host, sh);
+        sec_setup(guest, sg);
+        if !is_hex(host.keys, K_PUBLIC, "8c514b279c3211ce4c8bc7575883b3ac36cc8b81bd3cf92630f26afb1cca337f") { return 1u64; }
+        if !is_hex(guest.keys, K_PUBLIC, "cfdac60312f2674778e8cb01118f6694c531ffdd4218cf21e04bd72af47b1526") { return 2u64; }
+        // Nothing is sealed before the keys are agreed.
+        let n0: u64 = put_text(pt, 0u64, "OK 9");
+        if seal(host, pt, n0, wire) != 0u64 { return 3u64; }
+        // The host pairs from the guest's key, the guest from the host's.
+        copy_at(host.keys, K_PEER, guest.keys, K_PUBLIC, KEY_BYTES);
+        if !sec_pair(host, ROLE_HOST) { return 4u64; }
+        copy_at(guest.keys, K_PEER, host.keys, K_PUBLIC, KEY_BYTES);
+        if !sec_pair(guest, ROLE_GUEST) { return 5u64; }
+        if !is_hex(host.keys, K_SEND, "ca1a8a7f76483af7964756c4b7227370d7b8e7ef1c660205bf2c6657dd64ff60") { return 6u64; }
+        if !is_hex(host.keys, K_RECV, "fc483367af8197e87b96637792c640854920a09006b11ebf5a87bc1ba6a77ede") { return 7u64; }
+        if !is_hex(guest.keys, K_SEND, "fc483367af8197e87b96637792c640854920a09006b11ebf5a87bc1ba6a77ede") { return 8u64; }
+        if !is_hex(guest.keys, K_RECV, "ca1a8a7f76483af7964756c4b7227370d7b8e7ef1c660205bf2c6657dd64ff60") { return 9u64; }
+        if sec_code(host) != 0x7ef0f5cdu64 || sec_code(guest) != 0x7ef0f5cdu64 { return 10u64; }
+        // The host's "OK 9" under number 0 is the reference datagram, 29 bytes.
+        let s1: u64 = seal(host, pt, n0, wire);
+        if s1 != 29u64 { return 11u64; }
+        if !is_hex(wire, 0u64, "530000000000000000d713f314c55ff46f932d929bfadd5e3b467255d5") { return 12u64; }
+        // The guest opens it; the host does not open its own, which is not under the key it receives with.
+        let p1: u64 = unseal(guest, wire, s1, got);
+        if p1 != 4u64 || !text_is(got, p1, "OK 9") { return 13u64; }
+        if unseal(host, wire, s1, got) != 0u64 { return 14u64; }
+        // A changed byte: the tag says no.
+        wire[10] = wire[10] ^ 1u8;
+        if unseal(guest, wire, s1, got) != 0u64 { return 15u64; }
+        wire[10] = wire[10] ^ 1u8;
+        // The number is spent: the host's next datagram carries 1, and matches the reference.
+        let n1: u64 = put_text(pt, 0u64, "MOVE 1 7 3");
+        let s2: u64 = seal(host, pt, n1, wire);
+        if s2 != 35u64 { return 16u64; }
+        if !is_hex(wire, 0u64, "5300000000000000014022dbe507c0f1664ed42e3c19129fde0f5b1d8c9c2521a6290c") { return 17u64; }
+        if unseal(guest, wire, s2, got) != 10u64 || !text_is(got, 10u64, "MOVE 1 7 3") { return 18u64; }
+        copy_bytes(kept, wire, s2);
+        // The other way round: the guest's first datagram is under number 0 and its own key.
+        let s3: u64 = seal(guest, pt, n1, wire);
+        if !is_hex(wire, 0u64, "53000000000000000035731399bf8dd25acae65dedd230270426d7e0ec96af2cb6bcbf") { return 19u64; }
+        if unseal(host, wire, s3, got) != 10u64 { return 20u64; }
+        // A replay from far back is dropped; the same datagram from a moment ago is handed on,
+        // since a stone sent again has to be answered again.
+        host.tx_seq = 200u64;
+        let nb: u64 = put_text(pt, 0u64, "BYE");
+        let s4: u64 = seal(host, pt, nb, wire);
+        if !is_hex(wire, 0u64, "5300000000000000c876dd81f8be3559c650d0af6839ebc8824c6993") { return 21u64; }
+        if unseal(guest, wire, s4, got) != 3u64 { return 22u64; }
+        let s5: u64 = seal(host, pt, n1, wire);
+        if unseal(guest, kept, s2, got) != 0u64 { return 23u64; }
+        if unseal(guest, wire, s5, got) != 10u64 { return 24u64; }
+        if unseal(guest, wire, s5, got) != 10u64 { return 25u64; }
+        // Too small: 0, and nothing is written.
+        if seal(host, pt, n1, tiny) != 0u64 { return 26u64; }
+        if unseal(guest, wire, 9u64, got) != 0u64 { return 27u64; }
+        // A key that is no good: the shared secret would be all zero, and the channel stays unready.
+        let mut bad: Sec = sec_new(kb);
+        sec_setup(bad, sh);
+        for i in 0..KEY_BYTES {
+            bad.keys[K_PEER + i] = 0u8;
+        }
+        if sec_pair(bad, ROLE_HOST) { return 28u64; }
+        if bad.ready != 0u64 { return 29u64; }
+    }
+    return 0u64;
+}
+
+// Opens a sealed reply so that a test can look at its text.
+@verify(checked)
+fn opened(sec: inout Sec, wire: Slice<u8>, len: u64, scratch: MutSlice<u8>) -> u64 effect(pure)
+    requires(wire.len >= len)
+    requires(sec.keys.len >= KEYS_LEN)
+    ensures(result <= scratch.len)
+    ensures(sec.keys.len >= KEYS_LEN)
+{
+    return unseal(sec, wire, len, scratch);
+}
+
+// Sends the stone in flight of `a` to `d`, sealed, as the socket would, and hands
+// the sealed reply back to `a` unless the reply is lost. The reply is an ACK, which
+// looks at no board, so `a` is given `d`'s board for that call. Returns what handling
+// the stone led to on `d`.
+fn carry(sec_a: inout Sec, sec_d: inout Sec, a: inout Net, d: inout Net, gd: inout Game, bd: inout MutSlice<u8>, hxd: inout MutSlice<u64>, hyd: inout MutSlice<u64>,
+         pt: inout MutSlice<u8>, wire: inout MutSlice<u8>, out: inout MutSlice<u8>, scratch: inout MutSlice<u8>, reply_lost: bool) -> u64 effect(pure)
+    requires(sec_a.keys.len >= KEYS_LEN)
+    requires(sec_d.keys.len >= KEYS_LEN)
+    ensures(sec_a.keys.len >= KEYS_LEN)
+    ensures(sec_d.keys.len >= KEYS_LEN)
+{
+    let len: u64 = enc_move(pt, a.out_ply, a.out_x, a.out_y);
+    let sealed_len: u64 = seal(sec_a, pt, len, wire);
+    let mut ev: u64 = 0u64;
+    let reply: u64 = take_packet(sec_d, d, gd, bd, hxd, hyd, wire, sealed_len, d.peer, out, scratch, ev);
+    net_sent(a);
+    // The reply goes back unless it was lost.
+    if !reply_lost {
+        let mut ev2: u64 = 0u64;
+        take_packet(sec_a, a, gd, bd, hxd, hyd, out, reply, a.peer, wire, scratch, ev2);
+    }
+    return ev;
+}
+
+// The handshake over the wire between a host and a guest: the knock, the welcome with
+// the host's key, the guest's key back, the host's sealed OK and the guest's answer.
+// Then that nothing in the clear is listened to any more, and a stone from before its
+// time is acknowledged and not placed.
+@verify(checked)
+@test
+fn test_the_handshake_over_the_wire() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        let bh: MutSlice<u8> = mem.alloc_slice::<u8>(MAX_N * MAX_N);
+        let hxh: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let hyh: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let bg: MutSlice<u8> = mem.alloc_slice::<u8>(MAX_N * MAX_N);
+        let hxg: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let hyg: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let kh: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let kg: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let sh: MutSlice<u8> = mem.alloc_slice::<u8>(KEY_BYTES);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(KEY_BYTES);
+        let pt: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let wire: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let scratch: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let host_at: u64 = 0x7F000001u64 << 32u64 | 40000u64;
+        let guest_at: u64 = 0x7F000001u64 << 32u64 | 40001u64;
+        let other_at: u64 = 0x7F000001u64 << 32u64 | 40002u64;
+        let mut nh: Net = net_new(ROLE_HOST, guest_at);
+        let mut ng: Net = net_new(ROLE_GUEST, host_at);
+        let mut gh: Game = Game { n: 5u64, ply: 0u64, over: 0u64 };
+        let mut gg: Game = Game { n: 9u64, ply: 0u64, over: 0u64 };
+        seeded_bytes(7u64, sh);
+        seeded_bytes(9u64, sg);
+        let mut sech: Sec = sec_new(kh);
+        let mut secg: Sec = sec_new(kg);
+        sec_setup(sech, sh);
+        sec_setup(secg, sg);
+        try_reset(gh, bh);
+        try_reset(gg, bg);
+        let mut ev: u64 = 0u64;
+
+        // Before the knock the host answers nothing.
+        if take_packet(sech, nh, gh, bh, hxh, hyh, "MOVE 1 0 0", 10u64, guest_at, out, scratch, ev) != 0u64 || ev != 0u64 { return 1u64; }
+        // The knock: the size and the host's key, in the clear. Nobody is linked yet.
+        if take_packet(sech, nh, gh, bh, hxh, hyh, "HELLO", 5u64, guest_at, out, scratch, ev) != 74u64 { return 2u64; }
+        if ev != 0u64 || nh.linked != 0u64 { return 2u64; }
+        if !text_is(out, 10u64, "WELCOME 5 ") { return 2u64; }
+        // The guest takes it: the size, keys from the host's key, and its own key back.
+        ev = 0u64;
+        if take_packet(secg, ng, gg, bg, hxg, hyg, out, 74u64, host_at, wire, scratch, ev) != 68u64 { return 3u64; }
+        if ev != 0u64 || ng.linked != 0u64 || gg.n != 5u64 || secg.ready != 1u64 { return 4u64; }
+        if !text_is(wire, 4u64, "KEY ") { return 4u64; }
+        // The host takes the key: traffic keys, the same pairing code, still not linked.
+        ev = 0u64;
+        if take_packet(sech, nh, gh, bh, hxh, hyh, wire, 68u64, guest_at, out, scratch, ev) != 0u64 { return 5u64; }
+        if ev != 0u64 || sech.ready != 1u64 || nh.linked != 0u64 { return 5u64; }
+        if sec_code(sech) != sec_code(secg) { return 5u64; }
+        // The host's sealed OK: the guest opens it, links, and answers in kind; the host
+        // links on that answer.
+        let n_ok: u64 = put_text(pt, 0u64, "OK");
+        let s_ok: u64 = seal(sech, pt, n_ok, wire);
+        ev = 0u64;
+        let s_back: u64 = take_packet(secg, ng, gg, bg, hxg, hyg, wire, s_ok, host_at, out, scratch, ev);
+        if (ev & EV_LINKED) == 0u64 || ng.linked != 1u64 || s_back == 0u64 { return 6u64; }
+        if opened(sech, out, s_back, scratch) != 2u64 { return 6u64; }
+        ev = 0u64;
+        if take_packet(sech, nh, gh, bh, hxh, hyh, out, s_back, guest_at, wire, scratch, ev) != 0u64 { return 7u64; }
+        if (ev & EV_LINKED) == 0u64 || nh.linked != 1u64 { return 7u64; }
+        // From now on nothing in the clear is listened to, and nothing sealed from elsewhere.
+        ev = 0u64;
+        if take_packet(sech, nh, gh, bh, hxh, hyh, "HELLO", 5u64, guest_at, out, scratch, ev) != 0u64 || ev != 0u64 { return 8u64; }
+        if take_packet(secg, ng, gg, bg, hxg, hyg, "ACK 1", 5u64, host_at, out, scratch, ev) != 0u64 || ev != 0u64 { return 8u64; }
+        if take_packet(secg, ng, gg, bg, hxg, hyg, wire, s_ok, other_at, out, scratch, ev) != 0u64 || ev != 0u64 { return 8u64; }
+        if take_packet(sech, nh, gh, bh, hxh, hyh, out, s_back, other_at, wire, scratch, ev) != 0u64 || ev != 0u64 { return 8u64; }
+        // A stone from before its time is acknowledged and not placed.
+        let stale: u64 = enc_move(pt, 9u64, 0u64, 4u64);
+        let s_stale: u64 = seal(secg, pt, stale, wire);
+        ev = 0u64;
+        let s_ack: u64 = take_packet(sech, nh, gh, bh, hxh, hyh, wire, s_stale, guest_at, out, scratch, ev);
+        if opened(secg, out, s_ack, scratch) != 5u64 { return 9u64; }
+        if ev != 0u64 || gh.ply != 0u64 { return 9u64; }
+        if !text_is(scratch, 5u64, "ACK 9") { return 9u64; }
+    }
+    return 0u64;
+}
+
+// One black stone of the wire game, the host's: placed at home, sent with the first
+// acknowledgement lost when `lost`, and sent again while it is still in flight.
+// `last` is the stone that wins. Returns 0, or what was wrong.
+@verify(checked)
+fn black_stone(sech: inout Sec, secg: inout Sec, nh: inout Net, ng: inout Net, gh: inout Game, gg: inout Game,
+               bh: inout MutSlice<u8>, bg: inout MutSlice<u8>, hxh: inout MutSlice<u64>, hyh: inout MutSlice<u64>, hxg: inout MutSlice<u64>, hyg: inout MutSlice<u64>,
+               pt: inout MutSlice<u8>, wire: inout MutSlice<u8>, out: inout MutSlice<u8>, scratch: inout MutSlice<u8>, x: u64, y: u64, last: bool, lost: bool) -> u64 effect(pure)
+    requires(sech.keys.len >= KEYS_LEN)
+    requires(secg.keys.len >= KEYS_LEN)
+    ensures(sech.keys.len >= KEYS_LEN)
+    ensures(secg.keys.len >= KEYS_LEN)
+{
+    if gh.over != 0u64 || to_move(gh) != BLACK { return 10u64; }
+    let r: u64 = try_place(gh, bh, hxh, hyh, x, y);
+    if last {
+        if r != BLACK_WON { return 11u64; }
+    }
+    if !last {
+        if r != PLACED { return 11u64; }
+    }
+    net_start_move(nh, gh.ply, x, y);
+    let ev: u64 = carry(sech, secg, nh, ng, gg, bg, hxg, hyg, pt, wire, out, scratch, lost);
+    if (ev & EV_MOVE) == 0u64 { return 12u64; }
+    // Sent again while it is in flight; once acknowledged, that is a stone of number 0, which is ignored.
+    let ev2: u64 = carry(sech, secg, nh, ng, gg, bg, hxg, hyg, pt, wire, out, scratch, false);
+    if (ev2 & EV_MOVE) != 0u64 { return 13u64; }
+    if nh.out_ply != 0u64 { return 14u64; }
+    return 0u64;
+}
+
+// One white stone of the wire game, the guest's, like `black_stone` without the
+// second sending.
+@verify(checked)
+fn white_stone(sech: inout Sec, secg: inout Sec, nh: inout Net, ng: inout Net, gh: inout Game, gg: inout Game,
+               bh: inout MutSlice<u8>, bg: inout MutSlice<u8>, hxh: inout MutSlice<u64>, hyh: inout MutSlice<u64>, hxg: inout MutSlice<u64>, hyg: inout MutSlice<u64>,
+               pt: inout MutSlice<u8>, wire: inout MutSlice<u8>, out: inout MutSlice<u8>, scratch: inout MutSlice<u8>, x: u64, y: u64) -> u64 effect(pure)
+    requires(sech.keys.len >= KEYS_LEN)
+    requires(secg.keys.len >= KEYS_LEN)
+    ensures(sech.keys.len >= KEYS_LEN)
+    ensures(secg.keys.len >= KEYS_LEN)
+{
+    if gg.over != 0u64 || to_move(gg) != WHITE { return 15u64; }
+    if try_place(gg, bg, hxg, hyg, x, y) != PLACED { return 16u64; }
+    net_start_move(ng, gg.ply, x, y);
+    let ev: u64 = carry(secg, sech, ng, nh, gh, bh, hxh, hyh, pt, wire, out, scratch, false);
+    if (ev & EV_MOVE) == 0u64 { return 17u64; }
+    if ng.out_ply != 0u64 { return 18u64; }
+    return 0u64;
+}
+
+// A whole encrypted game between a host and a guest with the keys already agreed:
+// nine stones with the first acknowledgement lost (black a row of five along the top,
+// white a row of four below it), a request for another game from both sides, and a
+// goodbye.
+@verify(checked)
+@test
+fn test_a_game_over_the_wire() -> u64 effect(pure) {
+    arena mem(16384u64) {
+        let bh: MutSlice<u8> = mem.alloc_slice::<u8>(MAX_N * MAX_N);
+        let hxh: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let hyh: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let bg: MutSlice<u8> = mem.alloc_slice::<u8>(MAX_N * MAX_N);
+        let hxg: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let hyg: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_N * MAX_N);
+        let kh: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let kg: MutSlice<u8> = mem.alloc_slice::<u8>(KEYS_LEN);
+        let sh: MutSlice<u8> = mem.alloc_slice::<u8>(KEY_BYTES);
+        let sg: MutSlice<u8> = mem.alloc_slice::<u8>(KEY_BYTES);
+        let pt: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let wire: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let scratch: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let kept: MutSlice<u8> = mem.alloc_slice::<u8>(256u64);
+        let mut nh: Net = net_new(ROLE_HOST, 0x7F000001u64 << 32u64 | 40001u64);
+        let mut ng: Net = net_new(ROLE_GUEST, 0x7F000001u64 << 32u64 | 40000u64);
+        let mut gh: Game = Game { n: 5u64, ply: 0u64, over: 0u64 };
+        let mut gg: Game = Game { n: 5u64, ply: 0u64, over: 0u64 };
+        seeded_bytes(7u64, sh);
+        seeded_bytes(9u64, sg);
+        let mut sech: Sec = sec_new(kh);
+        let mut secg: Sec = sec_new(kg);
+        sec_setup(sech, sh);
+        sec_setup(secg, sg);
+        copy_at(sech.keys, K_PEER, secg.keys, K_PUBLIC, KEY_BYTES);
+        copy_at(secg.keys, K_PEER, sech.keys, K_PUBLIC, KEY_BYTES);
+        if !sec_pair(sech, ROLE_HOST) || !sec_pair(secg, ROLE_GUEST) { return 1u64; }
+        nh.linked = 1u64;
+        ng.linked = 1u64;
+        try_reset(gh, bh);
+        try_reset(gg, bg);
+        let mut ev: u64 = 0u64;
+
+        // Nine stones, one call each: the channel's keys are known to the checker along
+        // a straight line, but a call on the channel under an `if` loses them (#49).
+        if black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 0u64, 0u64, false, true) != 0u64 { return black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 0u64, 0u64, false, true); }
+        if white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 0u64, 1u64) != 0u64 { return white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 0u64, 1u64); }
+        if gh.ply != 2u64 || gg.ply != 2u64 { return 19u64; }
+        if black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 1u64, 0u64, false, false) != 0u64 { return black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 1u64, 0u64, false, false); }
+        if white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 1u64, 1u64) != 0u64 { return white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 1u64, 1u64); }
+        if black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 2u64, 0u64, false, false) != 0u64 { return black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 2u64, 0u64, false, false); }
+        if white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 2u64, 1u64) != 0u64 { return white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 2u64, 1u64); }
+        if black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 3u64, 0u64, false, false) != 0u64 { return black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 3u64, 0u64, false, false); }
+        if white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 3u64, 1u64) != 0u64 { return white_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 3u64, 1u64); }
+        if black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 4u64, 0u64, true, false) != 0u64 { return black_stone(sech, secg, nh, ng, gh, gg, bh, bg, hxh, hyh, hxg, hyg, pt, wire, out, scratch, 4u64, 0u64, true, false); }
+        if gh.ply != 9u64 || gg.ply != 9u64 { return 19u64; }
+        if gh.over != 1u64 || gg.over != 1u64 { return 20u64; }
+        for c in 0..25u64 {
+            if bh[c] != bg[c] { return 21u64; }
+        }
+        // Over is over, on the wire too: acknowledged, not placed.
+        let late: u64 = enc_move(pt, 10u64, 8u64, 8u64);
+        let s_late: u64 = seal(sech, pt, late, wire);
+        ev = 0u64;
+        let s_ack: u64 = take_packet(secg, ng, gg, bg, hxg, hyg, wire, s_late, ng.peer, out, scratch, ev);
+        if opened(sech, out, s_ack, scratch) != 6u64 || ev != 0u64 { return 22u64; }
+
+        // The host asks for another game; the guest has not yet, so nothing happens.
+        net_ask_again(nh, gh.ply);
+        let again: u64 = enc_again(pt, gh.ply);
+        let s_again: u64 = seal(sech, pt, again, wire);
+        copy_bytes(kept, wire, s_again);
+        ev = 0u64;
+        if take_packet(secg, ng, gg, bg, hxg, hyg, kept, s_again, ng.peer, out, scratch, ev) != 0u64 || ev != 0u64 { return 23u64; }
+        // The guest asks too: both boards are cleared.
+        net_ask_again(ng, gg.ply);
+        let again2: u64 = enc_again(pt, gg.ply);
+        let s_again2: u64 = seal(secg, pt, again2, wire);
+        ev = 0u64;
+        if take_packet(sech, nh, gh, bh, hxh, hyh, wire, s_again2, nh.peer, out, scratch, ev) != 0u64 { return 24u64; }
+        if (ev & EV_RESET) == 0u64 || gh.ply != 0u64 || gh.over != 0u64 { return 24u64; }
+        if nh.again_local != 0u64 || bh[0u64] != EMPTY { return 25u64; }
+        ev = 0u64;
+        if take_packet(secg, ng, gg, bg, hxg, hyg, kept, s_again, ng.peer, out, scratch, ev) != 0u64 { return 26u64; }
+        if (ev & EV_RESET) == 0u64 || gg.ply != 0u64 || gg.over != 0u64 || bg[3u64] != EMPTY { return 26u64; }
+        // The host's request arriving once more, for the game that was, changes nothing.
+        let again3: u64 = enc_again(pt, 9u64);
+        let s_again3: u64 = seal(sech, pt, again3, wire);
+        ev = 0u64;
+        if take_packet(secg, ng, gg, bg, hxg, hyg, wire, s_again3, ng.peer, out, scratch, ev) != 0u64 || ev != 0u64 { return 27u64; }
+
+        // The guest leaves.
+        let bye: u64 = enc_bye(pt);
+        let s_bye: u64 = seal(secg, pt, bye, wire);
+        ev = 0u64;
+        if take_packet(sech, nh, gh, bh, hxh, hyh, wire, s_bye, nh.peer, out, scratch, ev) != 0u64 { return 28u64; }
+        if (ev & EV_BYE) == 0u64 || nh.left != 1u64 { return 29u64; }
+        // Who plays what, and which boards there are.
+        if my_color(nh) != BLACK || my_color(ng) != WHITE { return 32u64; }
+        if size_ok(4u64) || !size_ok(5u64) || !size_ok(15u64) || size_ok(16u64) { return 33u64; }
+        if shift(3u64, D_UP, 5u64) != 4u64 || shift(5u64, D_UP, 5u64) != 5u64 || shift(0u64, D_DOWN, 5u64) != 5u64 { return 34u64; }
+        if shift(2u64, D_DOWN, 5u64) != 1u64 || shift(2u64, D_NONE, 5u64) != 2u64 { return 35u64; }
+    }
+    return 0u64;
+}
+
+// A stone that is never acknowledged is given up after TRIES_MAX sendings.
+@verify(checked)
+@test
+fn test_a_stone_left_unacknowledged() -> u64 effect(pure) {
+    let mut nl: Net = net_new(ROLE_GUEST, 1u64);
+    nl.linked = 1u64;
+    net_start_move(nl, 1u64, 2u64, 2u64);
+    let mut t: u64 = 0u64;
+    while net_in_flight(nl) {
+        net_sent(nl);
+        t = t +% 1u64;
+    }
+    if t != TRIES_MAX || !net_lost(nl) { return 30u64; }
+    net_acked(nl);
+    if net_lost(nl) || net_in_flight(nl) { return 31u64; }
+    return 0u64;
+}
