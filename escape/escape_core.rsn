@@ -1,0 +1,1842 @@
+// Escape logic: the names of everything in the cottage, the parser that finds things by
+// their names, and the rules of the rooms.
+// Pure: no rendering, no input, no clock.
+module escape_core;
+
+import stdlib::hashmap;
+import stdlib::str;
+
+// "No such thing", for ids.
+const NONE: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// The rooms of the cottage.
+const ROOMS: u64 = 5u64;
+const HALL: u64 = 0u64;
+const KITCHEN: u64 = 1u64;
+const STUDY: u64 = 2u64;
+const CELLAR: u64 = 3u64;
+const BEDROOM: u64 = 4u64;
+
+// The six ways out of a room.
+const DIRS: u64 = 6u64;
+const NORTH: u64 = 0u64;
+const SOUTH: u64 = 1u64;
+const EAST: u64 = 2u64;
+const WEST: u64 = 3u64;
+const UP: u64 = 4u64;
+const DOWN: u64 = 5u64;
+
+// Where a room leads: a room number, `-` for a wall, `X` for the way out through the
+// front door. Six characters per room.
+const EXITS: Slice<u8> = "1X2-4--0---3---0------1------0";
+
+// Where a thing is: a room, in the pack, inside another thing, or not found yet.
+const INVENTORY: u8 = 100u8;
+const INSIDE: u8 = 128u8;
+const HIDDEN: u8 = 200u8;
+
+// The things, by number. The ones the rules name are spelled out.
+const OBJECTS: u64 = 21u64;
+const DOOR: u64 = 0u64;
+const MATCHES: u64 = 4u64;
+const CUPBOARD: u64 = 5u64;
+const CANDLE: u64 = 6u64;
+const DESK: u64 = 10u64;
+const LETTER: u64 = 11u64;
+const SHELF: u64 = 12u64;
+const PAINTING: u64 = 13u64;
+const SAFE: u64 = 14u64;
+const IRON_KEY: u64 = 15u64;
+const CRATE: u64 = 16u64;
+const BRASS_KEY: u64 = 17u64;
+const BED: u64 = 18u64;
+const CROWBAR: u64 = 19u64;
+
+// What a thing can do.
+const TAKEABLE: u8 = 1u8;
+const CONTAINER: u8 = 2u8;
+const OPENABLE: u8 = 4u8;
+const MOVABLE: u8 = 8u8;
+const READABLE: u8 = 16u8;
+const LIGHTABLE: u8 = 32u8;
+
+// What keeps a thing shut.
+const SHUT_BY_NOTHING: u8 = 0u8;
+const SHUT_BY_KEY: u8 = 1u8;
+const SHUT_BY_CODE: u8 = 2u8;
+const SHUT_BY_NAILS: u8 = 3u8;
+
+// A key lock that no key in the cottage opens.
+const NO_KEY: u8 = 255u8;
+
+// The state of a thing.
+const IS_OPEN: u8 = 1u8;
+const IS_LOCKED: u8 = 2u8;
+const IS_LIT: u8 = 4u8;
+
+// The safe's combination: the year the light was first lit.
+const CODE: u64 = 1871u64;
+
+// The names, "owner:alias;" one after another. A thing has several names; the same name
+// can belong to several things (two keys, two doors), which the tables chain.
+const OBJ_NAMES: Slice<u8> = "0:front door;0:door;0:way out;1:coat;1:jacket;1:hook;2:stove;2:range;2:hearth;3:table;4:matches;4:matchbox;4:match box;4:match;5:cupboard;5:closet;5:cabinet;5:larder;6:candle;6:candle stub;6:wax;7:back door;7:door;8:window;8:shutters;9:steps;9:stairs;9:staircase;9:cellar;10:desk;10:drawer;10:drawers;11:letter;11:note;11:paper;11:envelope;12:bookshelf;12:shelf;12:shelves;12:books;12:logbook;12:log book;12:logs;13:painting;13:picture;13:ship;14:safe;14:strongbox;14:steel door;15:iron key;15:key;15:iron;15:heavy key;16:crate;16:box;16:chest;16:lid;17:brass key;17:key;17:brass;17:small key;18:bed;18:mattress;18:frame;19:crowbar;19:bar;19:iron bar;19:pry bar;20:wardrobe;20:armoire;20:closet;";
+
+// The verbs, by number.
+const VERBS: u64 = 18u64;
+const V_LOOK: u64 = 0u64;
+const V_TAKE: u64 = 1u64;
+const V_DROP: u64 = 2u64;
+const V_OPEN: u64 = 3u64;
+const V_CLOSE: u64 = 4u64;
+const V_LIGHT: u64 = 5u64;
+const V_MOVE: u64 = 6u64;
+const V_UNLOCK: u64 = 7u64;
+const V_GO: u64 = 8u64;
+const V_PACK: u64 = 9u64;
+const V_CODE: u64 = 10u64;
+const V_PRY: u64 = 11u64;
+const V_READ: u64 = 12u64;
+const V_HELP: u64 = 13u64;
+const V_QUIT: u64 = 14u64;
+const V_RESTART: u64 = 15u64;
+const V_USE: u64 = 16u64;
+const V_HINT_WORD: u64 = 17u64;
+
+const VERB_NAMES: Slice<u8> = "0:look;0:examine;0:x;0:inspect;0:search;0:check;0:study;0:l;1:take;1:get;1:grab;1:pick;1:collect;1:keep;2:drop;2:leave;2:discard;3:open;4:close;4:shut;5:light;5:ignite;6:move;6:push;6:pull;6:lift;6:shift;6:straighten;6:tilt;7:unlock;8:go;8:walk;8:head;8:climb;8:run;8:return;9:inventory;9:inv;9:i;10:dial;10:enter;10:type;10:turn;10:set;11:pry;11:force;11:break;11:smash;11:lever;12:read;13:help;17:hint;17:clues;17:?;14:quit;15:restart;15:again;15:reset;16:use;";
+
+// The ways out and the rooms by name: owners 0..5 are the directions, 100 and up are rooms.
+const PLACE_NAMES: Slice<u8> = "0:north;0:n;1:south;1:s;2:east;2:e;3:west;3:w;4:up;4:u;5:down;5:d;100:hall;100:entrance;100:foyer;101:kitchen;101:scullery;102:study;102:office;102:library;103:cellar;103:basement;104:bedroom;104:landing;";
+
+// Room owners in the place table are 100 + the room.
+const PLACE_ROOM: u64 = 100u64;
+
+// How many entries each table may hold, and the maps' capacity (a power of two).
+const OBJ_CAP: u64 = 96u64;
+const VERB_CAP: u64 = 64u64;
+const PLACE_CAP: u64 = 32u64;
+const MAP_CAP: u64 = 256u64;
+
+// A line of input: at most MAX_WORDS words, and a phrase joined from them at most
+// PHRASE_CAP bytes.
+const MAX_WORDS: u64 = 8u64;
+const PHRASE_CAP: u64 = 64u64;
+
+// The most words a thing's name has.
+const NAME_WORDS: u64 = 3u64;
+
+// What the parser says. `a` and `b` are things, rooms or keys as noted; `text_start`
+// and `text_len` point into the line for words the screen should quote.
+const R_NOTHING: u64 = 0u64;
+const R_DONT_KNOW: u64 = 1u64;
+const R_NO_SUCH: u64 = 2u64;
+const R_AMBIGUOUS: u64 = 3u64;
+const R_DARK: u64 = 4u64;
+const R_WHAT: u64 = 5u64;
+const R_LOOK: u64 = 6u64;
+const R_ROOM: u64 = 7u64;
+const R_TAKE: u64 = 8u64;
+const R_HAVE: u64 = 9u64;
+const R_NOT_TAKEABLE: u64 = 10u64;
+const R_DROP: u64 = 11u64;
+const R_NOT_HOLDING: u64 = 12u64;
+const R_OPEN: u64 = 13u64;
+const R_UNLOCK_OPEN: u64 = 14u64;
+const R_PRIED: u64 = 15u64;
+const R_ALREADY_OPEN: u64 = 16u64;
+const R_ALREADY_CLOSED: u64 = 17u64;
+const R_NOT_OPENABLE: u64 = 18u64;
+const R_UNLOCK: u64 = 19u64;
+const R_LOCKED: u64 = 20u64;
+const R_STUFFED: u64 = 21u64;
+const R_NEED_CODE: u64 = 22u64;
+const R_NAILED: u64 = 23u64;
+const R_NOT_LOCKED: u64 = 24u64;
+const R_LIT: u64 = 25u64;
+const R_NO_MATCHES: u64 = 26u64;
+const R_NOT_LIGHTABLE: u64 = 27u64;
+const R_REVEAL: u64 = 28u64;
+const R_MOVED: u64 = 29u64;
+const R_NOT_MOVABLE: u64 = 30u64;
+const R_WENT: u64 = 31u64;
+const R_NO_WAY: u64 = 32u64;
+const R_DOOR_LOCKED: u64 = 33u64;
+const R_PACK: u64 = 34u64;
+const R_READ: u64 = 35u64;
+const R_NOT_READABLE: u64 = 36u64;
+const R_CODE_OK: u64 = 37u64;
+const R_CODE_WRONG: u64 = 38u64;
+const R_USELESS: u64 = 39u64;
+const R_HELP: u64 = 40u64;
+const R_HINT: u64 = 41u64;
+const R_RESTART: u64 = 42u64;
+const R_QUIT: u64 = 43u64;
+const R_ESCAPED: u64 = 44u64;
+const R_CLOSED: u64 = 45u64;
+
+// One table of names: where each name is in its text, whom it names, and the next name
+// with the same hash. The map takes a name's hash to the first of those.
+struct Names {
+    start: Slice<u64>,
+    len: Slice<u64>,
+    owner: Slice<u64>,
+    next: Slice<u64>,
+    map: hashmap::HashMap64,
+}
+
+// Where the player is and how far the game has got.
+struct Game {
+    room: u64,
+    moves: u64,
+    over: u64,
+}
+
+// What the parser made of a line.
+struct Reply {
+    code: u64,
+    a: u64,
+    b: u64,
+    text_start: u64,
+    text_len: u64,
+}
+
+// The entries of `blob`, "owner:name;", into the arrays and the map. False when the
+// text is malformed or the table is full.
+fn build_names(blob: Slice<u8>, start: inout MutSlice<u64>, len: inout MutSlice<u64>,
+               owner: inout MutSlice<u64>, next: inout MutSlice<u64>, map: inout hashmap::HashMap64, cap: u64) -> bool effect(pure)
+    requires(cap > 0u64)
+    requires(start.len >= cap)
+    requires(len.len >= cap)
+    requires(owner.len >= cap)
+    requires(next.len >= cap)
+{
+    let mut i: u64 = 0u64;
+    let mut n: u64 = 0u64;
+    while i < blob.len {
+        let mut who: u64 = 0u64;
+        while i < blob.len {
+            if blob[i] == b':' {
+                break;
+            }
+            if blob[i] < b'0' {
+                return false;
+            }
+            if blob[i] > b'9' {
+                return false;
+            }
+            who = who *% 10u64 +% ((blob[i] -% b'0') as u64);
+            i = i +% 1u64;
+        }
+        // The ':' itself. A text that ends here is malformed.
+        if i >= blob.len {
+            return false;
+        }
+        i = i +% 1u64;
+        let from: u64 = i;
+        while i < blob.len {
+            if blob[i] == b';' {
+                break;
+            }
+            i = i +% 1u64;
+        }
+        if n >= cap {
+            return false;
+        }
+        start[n] = from;
+        len[n] = i - from;
+        owner[n] = who;
+        next[n] = NONE;
+        let h: u64 = hashmap::fnv1a_bytes(blob[from..i]);
+        let first: u64 = hashmap::hm_get_or(map, h, NONE);
+        if first == NONE {
+            if !hashmap::hm_insert(map, h, n) {
+                return false;
+            }
+        } else {
+            // The hash is taken: join the end of its chain.
+            let mut c: u64 = first;
+            let mut guard: u64 = 0u64;
+            while guard < cap {
+                if c >= cap {
+                    break;
+                }
+                let nx: u64 = next[c];
+                if nx == NONE {
+                    break;
+                }
+                c = nx;
+                guard = guard +% 1u64;
+            }
+            if c >= cap {
+                return false;
+            }
+            next[c] = n;
+        }
+        n = n +% 1u64;
+        if i < blob.len {
+            i = i +% 1u64;
+        }
+    }
+    return true;
+}
+
+// One table, from the arena: its four arrays and its map, with the entries of `blob`
+// in them. `ok` is left at 0 when the text is malformed or the table is full.
+fn make_table(mem: inout Arena, blob: Slice<u8>, cap: u64, ok: inout u64) -> Names effect(pure)
+    requires(cap > 0u64)
+    ensures(result.start.len >= cap)
+    ensures(result.len.len >= cap)
+    ensures(result.owner.len >= cap)
+    ensures(result.next.len >= cap)
+{
+    let start: MutSlice<u64> = mem.alloc_slice::<u64>(cap);
+    let len: MutSlice<u64> = mem.alloc_slice::<u64>(cap);
+    let owner: MutSlice<u64> = mem.alloc_slice::<u64>(cap);
+    let next: MutSlice<u64> = mem.alloc_slice::<u64>(cap);
+    let mut map: hashmap::HashMap64 = hashmap::hm_new(mem, MAP_CAP);
+    ok = 0u64;
+    disjoint_check(blob, start);
+    disjoint_check(blob, len);
+    disjoint_check(blob, owner);
+    disjoint_check(blob, next);
+    if build_names(blob, start, len, owner, next, map, cap) {
+        ok = 1u64;
+    }
+    return Names { start: start, len: len, owner: owner, next: next, map: map };
+}
+
+// Whether the name at `from`, `len` bytes into `blob`, spells `text`.
+fn entry_text_eq(blob: Slice<u8>, from: u64, len: u64, text: Slice<u8>) -> bool effect(pure) {
+    if len != text.len {
+        return false;
+    }
+    let mut i: u64 = from;
+    let mut j: u64 = 0u64;
+    while j < len {
+        if i >= blob.len {
+            return false;
+        }
+        if blob[i] != text[j] {
+            return false;
+        }
+        i = i +% 1u64;
+        j = j +% 1u64;
+    }
+    return true;
+}
+
+// The first entry that spells `text`, or NONE.
+fn find_entry(n: Names, blob: Slice<u8>, text: Slice<u8>, cap: u64) -> u64 effect(pure)
+    requires(cap > 0u64)
+    requires(n.start.len >= cap)
+    requires(n.len.len >= cap)
+    requires(n.next.len >= cap)
+{
+    let h: u64 = hashmap::fnv1a_bytes(text);
+    let mut cur: u64 = hashmap::hm_get_or(n.map, h, NONE);
+    let mut guard: u64 = 0u64;
+    while guard < cap {
+        if cur >= cap {
+            break;
+        }
+        if entry_text_eq(blob, n.start[cur], n.len[cur], text) {
+            return cur;
+        }
+        cur = n.next[cur];
+        guard = guard +% 1u64;
+    }
+    return NONE;
+}
+
+// Whether a thing can be seen and handled from `room`: lying there, in the pack, or in
+// an open thing that is in the room.
+fn visible_here(loc: Slice<u8>, state: Slice<u8>, o: u64, room: u64) -> bool effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(o < OBJECTS)
+    requires(room < ROOMS)
+{
+    let place: u8 = loc[o];
+    if place == (room as u8) {
+        return true;
+    }
+    if place == INVENTORY {
+        return true;
+    }
+    if place >= INSIDE {
+        let c: u64 = (place -% INSIDE) as u64;
+        if c >= OBJECTS {
+            return false;
+        }
+        if loc[c] != (room as u8) {
+            return false;
+        }
+        return (state[c] & IS_OPEN) == IS_OPEN;
+    }
+    return false;
+}
+
+// The cellar has no light of its own: the candle has to burn there or in the pack.
+fn can_see(room: u64, loc: Slice<u8>, state: Slice<u8>) -> bool effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(room < ROOMS)
+{
+    if room != CELLAR {
+        return true;
+    }
+    if (state[CANDLE] & IS_LIT) != IS_LIT {
+        return false;
+    }
+    let place: u8 = loc[CANDLE];
+    if place == (CELLAR as u8) {
+        return true;
+    }
+    return place == INVENTORY;
+}
+
+// Among the things that answer to `text` (whose first entry is `e`), the ones in view
+// here: the first one, and a second one in `second` when the name is ambiguous.
+fn visible_owner(n: Names, blob: Slice<u8>, text: Slice<u8>, e: u64, cap: u64,
+                 loc: Slice<u8>, state: Slice<u8>, room: u64, second: inout u64) -> u64 effect(pure)
+    requires(cap > 0u64)
+    requires(n.start.len >= cap)
+    requires(n.len.len >= cap)
+    requires(n.owner.len >= cap)
+    requires(n.next.len >= cap)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(room < ROOMS)
+{
+    second = NONE;
+    let mut found: u64 = NONE;
+    let mut cur: u64 = e;
+    let mut guard: u64 = 0u64;
+    while guard < cap {
+        if cur >= cap {
+            break;
+        }
+        if entry_text_eq(blob, n.start[cur], n.len[cur], text) {
+            let who: u64 = n.owner[cur];
+            if who < OBJECTS {
+                if visible_here(loc, state, who, room) {
+                    if found == NONE {
+                        found = who;
+                    } else {
+                        if who != found {
+                            second = who;
+                        }
+                    }
+                }
+            }
+        }
+        cur = n.next[cur];
+        guard = guard +% 1u64;
+    }
+    return found;
+}
+
+// A lower-case letter.
+fn lower(c: u8) -> u8 effect(pure) {
+    if c >= b'A' && c <= b'Z' {
+        return c +% 32u8;
+    }
+    return c;
+}
+
+// The words of `line`, separated by spaces: where each starts and how long it is.
+// Returns how many there are, at most MAX_WORDS; the rest of the line is left out.
+fn split_words(line: Slice<u8>, ws: inout MutSlice<u64>, wl: inout MutSlice<u64>) -> u64 effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    ensures(result <= MAX_WORDS)
+{
+    let mut i: u64 = 0u64;
+    let mut n: u64 = 0u64;
+    while i < line.len {
+        if line[i] == b' ' {
+            i = i +% 1u64;
+        } else {
+            if n >= MAX_WORDS {
+                break;
+            }
+            let from: u64 = i;
+            while i < line.len {
+                if line[i] == b' ' {
+                    break;
+                }
+                i = i +% 1u64;
+            }
+            ws[n] = from;
+            wl[n] = i - from;
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+// Word `k` of the line, empty when there is none.
+fn word_at(line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, k: u64) -> Slice<u8> effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(k < MAX_WORDS)
+    ensures(result.len <= line.len)
+{
+    let from: u64 = ws[k];
+    let end: u64 = from +% wl[k];
+    if end < from {
+        return line[0..0];
+    }
+    if from > line.len {
+        return line[0..0];
+    }
+    if end > line.len {
+        return line[0..0];
+    }
+    return line[from..end];
+}
+
+// Words `from` to `from + count` of the line as one phrase, in lower case with single
+// spaces, skipping "the", "a" and "an". Words beyond MAX_WORDS do not exist. Returns
+// the phrase's length; 0 for no words at all.
+fn join_words(line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, from: u64, count: u64, out: inout MutSlice<u8>) -> u64 effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(out.len >= PHRASE_CAP)
+    ensures(result <= PHRASE_CAP)
+{
+    let mut pos: u64 = 0u64;
+    let mut end: u64 = from +% count;
+    if end > MAX_WORDS {
+        end = MAX_WORDS;
+    }
+    let mut k: u64 = from;
+    if k > end {
+        k = end;
+    }
+    while k < end {
+        let w: Slice<u8> = word_at(line, ws, wl, k);
+        if !str::str_eq(w, "the") {
+            if !str::str_eq(w, "a") {
+                if !str::str_eq(w, "an") {
+                    if w.len > 0u64 {
+                        if pos > 0u64 {
+                            if pos < PHRASE_CAP {
+                                out[pos] = b' ';
+                                pos = pos +% 1u64;
+                            }
+                        }
+                        let mut j: u64 = 0u64;
+                        while j < w.len {
+                            if pos >= PHRASE_CAP {
+                                break;
+                            }
+                            out[pos] = lower(w[j]);
+                            pos = pos +% 1u64;
+                            j = j +% 1u64;
+                        }
+                    }
+                }
+            }
+        }
+        k = k +% 1u64;
+    }
+    if pos > PHRASE_CAP {
+        pos = PHRASE_CAP;
+    }
+    return pos;
+}
+
+// Whether word `k` is a number.
+fn word_is_digits(line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, k: u64) -> bool effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(k < MAX_WORDS)
+{
+    let w: Slice<u8> = word_at(line, ws, wl, k);
+    if w.len == 0u64 {
+        return false;
+    }
+    let mut j: u64 = 0u64;
+    while j < w.len {
+        if w[j] < b'0' {
+            return false;
+        }
+        if w[j] > b'9' {
+            return false;
+        }
+        j = j +% 1u64;
+    }
+    return true;
+}
+
+// Whether word `k` is "up" or "down": "pick up the key", "look down the steps".
+fn is_up_or_down(line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, k: u64) -> bool effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(k < MAX_WORDS)
+{
+    let w: Slice<u8> = word_at(line, ws, wl, k);
+    if str::str_eq(w, "up") || str::str_eq(w, "down") {
+        return true;
+    }
+    return false;
+}
+
+// Whether word `k` is one of the prepositions that separate a thing from the thing it
+// is used on.
+fn is_preposition(line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, k: u64) -> bool effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(k < MAX_WORDS)
+{
+    let w: Slice<u8> = word_at(line, ws, wl, k);
+    if str::str_eq(w, "on") || str::str_eq(w, "with") || str::str_eq(w, "to") {
+        return true;
+    }
+    if str::str_eq(w, "at") || str::str_eq(w, "using") || str::str_eq(w, "into") || str::str_eq(w, "onto") {
+        return true;
+    }
+    return false;
+}
+
+// The thing a phrase names, trying its longest reading first: "brass key" before
+// "brass". `count` words from word `from`. Returns NONE and sets `reply` when nothing
+// in view answers to it; `second` gets the other thing when the name is ambiguous.
+fn resolve(obj: Names, line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, from: u64, count: u64,
+           loc: Slice<u8>, state: Slice<u8>, room: u64, phrase: inout MutSlice<u8>, second: inout u64) -> u64 effect(pure)
+    requires(obj.start.len >= OBJ_CAP)
+    requires(obj.len.len >= OBJ_CAP)
+    requires(obj.owner.len >= OBJ_CAP)
+    requires(obj.next.len >= OBJ_CAP)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(room < ROOMS)
+    requires(phrase.len >= PHRASE_CAP)
+{
+    second = NONE;
+    let mut k: u64 = count;
+    if k > NAME_WORDS {
+        k = NAME_WORDS;
+    }
+    while k > 0u64 {
+        let n: u64 = join_words(line, ws, wl, from, k, phrase);
+        if n > phrase.len {
+            return NONE;
+        }
+        let text: Slice<u8> = phrase[0..n];
+        let e: u64 = find_entry(obj, OBJ_NAMES, text, OBJ_CAP);
+        if e != NONE {
+            let found: u64 = visible_owner(obj, OBJ_NAMES, text, e, OBJ_CAP, loc, state, room, second);
+            if found != NONE {
+                return found;
+            }
+        }
+        k = k -% 1u64;
+    }
+    return NONE;
+}
+
+// Where a room leads.
+fn exit_of(room: u64, dir: u64) -> u8 effect(pure)
+    requires(room < ROOMS)
+    requires(dir < DIRS)
+{
+    return EXITS[room * DIRS + dir];
+}
+
+// The thing's place as a number, for the rules that compare places.
+fn is_held(loc: Slice<u8>, o: u64) -> bool effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(o < OBJECTS)
+{
+    return loc[o] == INVENTORY;
+}
+
+// Puts a thing in the pack.
+fn put_reply(reply: inout Reply, code: u64, a: u64, b: u64) -> void effect(pure) {
+    reply.code = code;
+    reply.a = a;
+    reply.b = b;
+    reply.text_start = 0u64;
+    reply.text_len = 0u64;
+}
+
+// The thing `t` is opened, if it can be: unlocked with a key that is held (the one
+// named as the tool, or the one that fits), pried with the crowbar, or left shut.
+// Sets `reply`; sets `g.over` when the thing is the front door.
+fn open_thing(g: inout Game, loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+              props: Slice<u8>, lock: Slice<u8>, key: Slice<u8>, t: u64, tool: u64, reply: inout Reply) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(props.len >= OBJECTS)
+    requires(lock.len >= OBJECTS)
+    requires(key.len >= OBJECTS)
+    requires(t < OBJECTS)
+{
+    if (props[t] & OPENABLE) != OPENABLE {
+        put_reply(reply, R_NOT_OPENABLE, t, NONE);
+        return;
+    }
+    let mut used_key: u64 = NONE;
+    let mut pried: bool = false;
+    if (state[t] & IS_LOCKED) == IS_LOCKED {
+        let kind: u8 = lock[t];
+        if kind == SHUT_BY_KEY {
+            let k: u8 = key[t];
+            if k == NO_KEY {
+                put_reply(reply, R_STUFFED, t, NONE);
+                return;
+            }
+            let ku: u64 = k as u64;
+            let mut fits: bool = false;
+            if tool < OBJECTS {
+                if (tool as u8) == k {
+                    fits = true;
+                }
+            }
+            if ku < OBJECTS {
+                if loc[ku] == INVENTORY {
+                    fits = true;
+                }
+            }
+            if !fits {
+                put_reply(reply, R_LOCKED, t, NONE);
+                return;
+            }
+            state[t] = state[t] -% IS_LOCKED;
+            used_key = ku;
+        } else {
+            if kind == SHUT_BY_CODE {
+                put_reply(reply, R_NEED_CODE, t, NONE);
+                return;
+            }
+            if kind == SHUT_BY_NAILS {
+                let mut has_bar: bool = false;
+                if tool == CROWBAR {
+                    has_bar = true;
+                }
+                if loc[CROWBAR] == INVENTORY {
+                    has_bar = true;
+                }
+                if !has_bar {
+                    put_reply(reply, R_NAILED, t, NONE);
+                    return;
+                }
+                state[t] = state[t] -% IS_LOCKED;
+                pried = true;
+            }
+        }
+    }
+    // Open; the front door lets the player out.
+    state[t] = state[t] | IS_OPEN;
+    if t == DOOR {
+        g.over = 1u64;
+        put_reply(reply, R_ESCAPED, DOOR, used_key);
+        return;
+    }
+    if pried {
+        put_reply(reply, R_PRIED, t, CROWBAR);
+        return;
+    }
+    if used_key != NONE {
+        put_reply(reply, R_UNLOCK_OPEN, t, used_key);
+        return;
+    }
+    put_reply(reply, R_OPEN, t, NONE);
+}
+
+// `unlock X` and `unlock X with Y`: the lock part of `open_thing`, stopping there.
+fn unlock_thing(loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+                lock: Slice<u8>, key: Slice<u8>, t: u64, tool: u64, reply: inout Reply) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(lock.len >= OBJECTS)
+    requires(key.len >= OBJECTS)
+    requires(t < OBJECTS)
+{
+    if (state[t] & IS_LOCKED) != IS_LOCKED {
+        put_reply(reply, R_NOT_LOCKED, t, NONE);
+        return;
+    }
+    let kind: u8 = lock[t];
+    if kind == SHUT_BY_KEY {
+        let k: u8 = key[t];
+        if k == NO_KEY {
+            put_reply(reply, R_STUFFED, t, NONE);
+            return;
+        }
+        let ku: u64 = k as u64;
+        let mut fits: bool = false;
+        if tool < OBJECTS {
+            if (tool as u8) == k {
+                fits = true;
+            }
+        }
+        if ku < OBJECTS {
+            if loc[ku] == INVENTORY {
+                fits = true;
+            }
+        }
+        if !fits {
+            put_reply(reply, R_LOCKED, t, NONE);
+            return;
+        }
+        state[t] = state[t] -% IS_LOCKED;
+        put_reply(reply, R_UNLOCK, t, ku);
+        return;
+    }
+    if kind == SHUT_BY_CODE {
+        put_reply(reply, R_NEED_CODE, t, NONE);
+        return;
+    }
+    if kind == SHUT_BY_NAILS {
+        let mut has_bar: bool = false;
+        if tool == CROWBAR {
+            has_bar = true;
+        }
+        if loc[CROWBAR] == INVENTORY {
+            has_bar = true;
+        }
+        if !has_bar {
+            put_reply(reply, R_NAILED, t, NONE);
+            return;
+        }
+        state[t] = state[t] -% IS_LOCKED;
+        put_reply(reply, R_PRIED, t, CROWBAR);
+        return;
+    }
+    put_reply(reply, R_NOT_LOCKED, t, NONE);
+}
+
+// `go`: through an exit. The front door has to be unlocked first; once it is, it lets
+// the player out.
+fn go_dir(g: inout Game, loc: Slice<u8>, state: inout MutSlice<u8>, dir: u64, reply: inout Reply) -> void effect(pure)
+    requires(dir < DIRS)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(g.room < ROOMS)
+    ensures(g.room < ROOMS)
+{
+    let e: u8 = exit_of(g.room, dir);
+    if e == b'X' {
+        if (state[DOOR] & IS_LOCKED) == IS_LOCKED {
+            put_reply(reply, R_DOOR_LOCKED, DOOR, NONE);
+            return;
+        }
+        state[DOOR] = state[DOOR] | IS_OPEN;
+        g.over = 1u64;
+        put_reply(reply, R_ESCAPED, DOOR, NONE);
+        return;
+    }
+    if e < b'0' || e > b'9' {
+        put_reply(reply, R_NO_WAY, NONE, NONE);
+        return;
+    }
+    // A room the map does not really have counts as the hall.
+    let mut room: u64 = (e -% b'0') as u64;
+    if room >= ROOMS {
+        room = HALL;
+    }
+    g.room = room;
+    put_reply(reply, R_WENT, g.room, NONE);
+}
+
+// How far the player has got, as the first step of the way out not yet taken; the
+// hints follow it.
+fn progress(loc: Slice<u8>, state: Slice<u8>) -> u64 effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+{
+    if (state[CANDLE] & IS_LIT) != IS_LIT {
+        return 0u64;
+    }
+    if loc[CROWBAR] == HIDDEN {
+        return 1u64;
+    }
+    if (state[CRATE] & IS_OPEN) != IS_OPEN {
+        return 2u64;
+    }
+    if (state[DESK] & IS_OPEN) != IS_OPEN {
+        return 3u64;
+    }
+    if loc[SAFE] == HIDDEN {
+        return 4u64;
+    }
+    if (state[SAFE] & IS_OPEN) != IS_OPEN {
+        return 5u64;
+    }
+    if (state[DOOR] & IS_LOCKED) == IS_LOCKED {
+        return 6u64;
+    }
+    return 7u64;
+}
+
+// The rules of the cottage, for things that were put where they started.
+fn reset_game(g: inout Game, loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+              props: inout MutSlice<u8>, lock: inout MutSlice<u8>, key: inout MutSlice<u8>) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(props.len >= OBJECTS)
+    requires(lock.len >= OBJECTS)
+    requires(key.len >= OBJECTS)
+{
+    g.room = HALL;
+    g.moves = 0u64;
+    g.over = 0u64;
+    for o in 0..OBJECTS {
+        loc[o] = HIDDEN;
+        state[o] = 0u8;
+        props[o] = 0u8;
+        lock[o] = SHUT_BY_NOTHING;
+        key[o] = NO_KEY;
+    }
+    // The hall: the front door, locked, and a coat with empty pockets.
+    set_thing(loc, state, props, lock, key, DOOR, HALL as u8, IS_LOCKED, OPENABLE, SHUT_BY_KEY, IRON_KEY as u8);
+    set_thing(loc, state, props, lock, key, 1u64, HALL as u8, 0u8, 0u8, SHUT_BY_NOTHING, NO_KEY);
+    // The kitchen: a stove, a table with the matches, a cupboard with the candle, a
+    // boarded back door, a painted window, the steps down.
+    set_thing(loc, state, props, lock, key, 2u64, KITCHEN as u8, 0u8, 0u8, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, 3u64, KITCHEN as u8, 0u8, 0u8, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, MATCHES, KITCHEN as u8, 0u8, TAKEABLE, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, CUPBOARD, KITCHEN as u8, 0u8, CONTAINER | OPENABLE, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, CANDLE, INSIDE +% (CUPBOARD as u8), 0u8, TAKEABLE | LIGHTABLE, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, 7u64, KITCHEN as u8, 0u8, 0u8, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, 8u64, KITCHEN as u8, 0u8, 0u8, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, 9u64, KITCHEN as u8, 0u8, 0u8, SHUT_BY_NOTHING, NO_KEY);
+    // The study: the desk with the letter in it, the shelf with the logbook, the
+    // painting, and the safe behind it.
+    set_thing(loc, state, props, lock, key, DESK, STUDY as u8, IS_LOCKED, CONTAINER | OPENABLE, SHUT_BY_KEY, BRASS_KEY as u8);
+    set_thing(loc, state, props, lock, key, LETTER, INSIDE +% (DESK as u8), 0u8, TAKEABLE | READABLE, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, SHELF, STUDY as u8, 0u8, READABLE, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, PAINTING, STUDY as u8, 0u8, MOVABLE, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, SAFE, HIDDEN, IS_LOCKED, CONTAINER | OPENABLE, SHUT_BY_CODE, NO_KEY);
+    set_thing(loc, state, props, lock, key, IRON_KEY, INSIDE +% (SAFE as u8), 0u8, TAKEABLE, SHUT_BY_NOTHING, NO_KEY);
+    // The cellar: the nailed crate with the brass key.
+    set_thing(loc, state, props, lock, key, CRATE, CELLAR as u8, IS_LOCKED, CONTAINER | OPENABLE, SHUT_BY_NAILS, NO_KEY);
+    set_thing(loc, state, props, lock, key, BRASS_KEY, INSIDE +% (CRATE as u8), 0u8, TAKEABLE, SHUT_BY_NOTHING, NO_KEY);
+    // The bedroom: the bed with the crowbar under it, a wardrobe no key opens.
+    set_thing(loc, state, props, lock, key, BED, BEDROOM as u8, 0u8, 0u8, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, CROWBAR, HIDDEN, 0u8, TAKEABLE, SHUT_BY_NOTHING, NO_KEY);
+    set_thing(loc, state, props, lock, key, 20u64, BEDROOM as u8, IS_LOCKED, OPENABLE, SHUT_BY_KEY, NO_KEY);
+}
+
+// One thing's starting place and nature.
+fn set_thing(loc: inout MutSlice<u8>, state: inout MutSlice<u8>, props: inout MutSlice<u8>,
+             lock: inout MutSlice<u8>, key: inout MutSlice<u8>, o: u64, place: u8, bits: u8, can: u8, shut: u8, k: u8) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(props.len >= OBJECTS)
+    requires(lock.len >= OBJECTS)
+    requires(key.len >= OBJECTS)
+    requires(o < OBJECTS)
+{
+    loc[o] = place;
+    state[o] = bits;
+    props[o] = can;
+    lock[o] = shut;
+    key[o] = k;
+}
+
+// The words `from` to `from + count` of the line, for the screen to quote back.
+fn quote_span(ws: Slice<u64>, wl: Slice<u64>, from: u64, count: u64, reply: inout Reply) -> void effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+{
+    reply.text_start = 0u64;
+    reply.text_len = 0u64;
+    if count == 0u64 {
+        return;
+    }
+    let first: u64 = from;
+    if first >= MAX_WORDS {
+        return;
+    }
+    let mut last: u64 = from +% count -% 1u64;
+    if last >= MAX_WORDS {
+        last = MAX_WORDS - 1u64;
+    }
+    if last < first {
+        return;
+    }
+    reply.text_start = ws[first];
+    reply.text_len = (ws[last] +% wl[last]) -% ws[first];
+}
+
+// Reads one line of the player: `reply` says what came of it, and the game moves on.
+// The tables come from `build_names` on the three name texts; `ws`, `wl` and `phrase`
+// are scratch for the parser.
+fn execute(line: Slice<u8>, g: inout Game, loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+           props: Slice<u8>, lock: Slice<u8>, key: Slice<u8>,
+           obj: Names, verb: Names, place: Names, reply: inout Reply,
+           ws: inout MutSlice<u64>, wl: inout MutSlice<u64>, phrase: inout MutSlice<u8>) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(props.len >= OBJECTS)
+    requires(lock.len >= OBJECTS)
+    requires(key.len >= OBJECTS)
+    requires(obj.start.len >= OBJ_CAP)
+    requires(obj.len.len >= OBJ_CAP)
+    requires(obj.owner.len >= OBJ_CAP)
+    requires(obj.next.len >= OBJ_CAP)
+    requires(verb.start.len >= VERB_CAP)
+    requires(verb.len.len >= VERB_CAP)
+    requires(verb.owner.len >= VERB_CAP)
+    requires(verb.next.len >= VERB_CAP)
+    requires(place.start.len >= PLACE_CAP)
+    requires(place.len.len >= PLACE_CAP)
+    requires(place.owner.len >= PLACE_CAP)
+    requires(place.next.len >= PLACE_CAP)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(phrase.len >= PHRASE_CAP)
+{
+    reply.code = R_NOTHING;
+    reply.a = NONE;
+    reply.b = NONE;
+    reply.text_start = 0u64;
+    reply.text_len = 0u64;
+    if g.over > 0u64 {
+        return;
+    }
+    // A room the game does not have counts as the hall.
+    if g.room >= ROOMS {
+        g.room = HALL;
+    }
+    let n: u64 = split_words(line, ws, wl);
+    if n == 0u64 {
+        return;
+    }
+    // A bare direction is a way of going.
+    let first: Slice<u8> = word_at(line, ws, wl, 0u64);
+    let pe: u64 = find_entry(place, PLACE_NAMES, first, PLACE_CAP);
+    if pe < PLACE_CAP {
+        let d: u64 = place.owner[pe];
+        if d < DIRS {
+            g.moves = g.moves +% 1u64;
+            go_dir(g, loc, state, d, reply);
+            return;
+        }
+    }
+    // The verb.
+    let ve: u64 = find_entry(verb, VERB_NAMES, first, VERB_CAP);
+    if ve >= VERB_CAP {
+        put_reply(reply, R_DONT_KNOW, NONE, NONE);
+        quote_span(ws, wl, 0u64, 1u64, reply);
+        return;
+    }
+    let mut v: u64 = verb.owner[ve];
+    // "enter" dials a number and otherwise goes somewhere.
+    if v == V_CODE {
+        if n >= 2u64 {
+            if !word_is_digits(line, ws, wl, 1u64) {
+                v = V_GO;
+            }
+        }
+    }
+    // What needs no thing.
+    if v == V_PACK {
+        g.moves = g.moves +% 1u64;
+        put_reply(reply, R_PACK, NONE, NONE);
+        return;
+    }
+    if v == V_HELP {
+        put_reply(reply, R_HELP, NONE, NONE);
+        return;
+    }
+    if v == V_RESTART {
+        put_reply(reply, R_RESTART, NONE, NONE);
+        return;
+    }
+    if v == V_QUIT {
+        put_reply(reply, R_QUIT, NONE, NONE);
+        return;
+    }
+    if v == V_GO {
+        g.moves = g.moves +% 1u64;
+        if n < 2u64 {
+            put_reply(reply, R_WHAT, V_GO, NONE);
+            return;
+        }
+        go_phrase(g, loc, state, line, ws, wl, n, place, phrase, reply);
+        return;
+    }
+    if v == V_HINT_WORD {
+        g.moves = g.moves +% 1u64;
+        put_reply(reply, R_HINT, progress(loc, state), NONE);
+        return;
+    }
+    // The rest is about things, which cannot be found in the dark.
+    if !can_see(g.room, loc, state) {
+        g.moves = g.moves +% 1u64;
+        put_reply(reply, R_DARK, NONE, NONE);
+        return;
+    }
+    if v == V_LOOK && n == 1u64 {
+        g.moves = g.moves +% 1u64;
+        put_reply(reply, R_ROOM, g.room, NONE);
+        return;
+    }
+    if v == V_CODE {
+        g.moves = g.moves +% 1u64;
+        if n < 2u64 {
+            put_reply(reply, R_WHAT, V_CODE, NONE);
+            return;
+        }
+        do_code(line, ws, wl, n, loc, state, phrase, reply);
+        return;
+    }
+    // The thing, and perhaps a second one after a preposition. A preposition right
+    // after the verb ("look at the painting") is no separator; `use` takes none.
+    let mut from1: u64 = 1u64;
+    if n > 2u64 {
+        if v != V_USE {
+            if is_preposition(line, ws, wl, 1u64) || is_up_or_down(line, ws, wl, 1u64) {
+                from1 = 2u64;
+            }
+        }
+    }
+    let mut pre: u64 = NONE;
+    let mut k: u64 = from1;
+    while k < n {
+        if is_preposition(line, ws, wl, k) {
+            pre = k;
+            break;
+        }
+        k = k +% 1u64;
+    }
+    let mut count1: u64 = n -% from1;
+    if pre != NONE {
+        count1 = pre -% from1;
+    }
+    if count1 == 0u64 {
+        g.moves = g.moves +% 1u64;
+        put_reply(reply, R_WHAT, v, NONE);
+        return;
+    }
+    let mut other: u64 = NONE;
+    let t: u64 = resolve(obj, line, ws, wl, from1, count1, loc, state, g.room, phrase, other);
+    g.moves = g.moves +% 1u64;
+    if t == NONE {
+        put_reply(reply, R_NO_SUCH, NONE, NONE);
+        quote_span(ws, wl, from1, count1, reply);
+        return;
+    }
+    // A name that fits two things in view asks which one is meant.
+    if other != NONE {
+        put_reply(reply, R_AMBIGUOUS, t, other);
+        return;
+    }
+    // The thing after the preposition.
+    let mut tool: u64 = NONE;
+    if pre != NONE {
+        let from2: u64 = pre +% 1u64;
+        let count2: u64 = n -% from2;
+        if count2 == 0u64 {
+            g.moves = g.moves +% 1u64;
+            put_reply(reply, R_WHAT, v, NONE);
+            return;
+        }
+        let mut other2: u64 = NONE;
+        let t2: u64 = resolve(obj, line, ws, wl, from2, count2, loc, state, g.room, phrase, other2);
+        if t2 == NONE {
+            put_reply(reply, R_NO_SUCH, NONE, NONE);
+            quote_span(ws, wl, from2, count2, reply);
+            return;
+        }
+        if other2 != NONE {
+            put_reply(reply, R_AMBIGUOUS, t2, other2);
+            return;
+        }
+        tool = t2;
+    }
+    if t >= OBJECTS {
+        put_reply(reply, R_NO_SUCH, NONE, NONE);
+        return;
+    }
+    if v == V_USE {
+        // "use crowbar on crate": the first thing is the tool, the second the target.
+        if tool >= OBJECTS {
+            put_reply(reply, R_WHAT, V_USE, t);
+            return;
+        }
+        apply_verb(g, loc, state, props, lock, key, v, tool, t, reply);
+        return;
+    }
+    apply_verb(g, loc, state, props, lock, key, v, t, tool, reply);
+}
+
+// "go somewhere": a direction by name, a room by name, or nothing.
+fn go_phrase(g: inout Game, loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+             line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, n: u64, place: Names,
+             phrase: inout MutSlice<u8>, reply: inout Reply) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(n >= 2u64)
+    requires(n <= MAX_WORDS)
+    requires(place.start.len >= PLACE_CAP)
+    requires(place.len.len >= PLACE_CAP)
+    requires(place.owner.len >= PLACE_CAP)
+    requires(place.next.len >= PLACE_CAP)
+    requires(phrase.len >= PHRASE_CAP)
+    requires(g.room < ROOMS)
+    ensures(g.room < ROOMS)
+{
+    // "go to the kitchen": the "to" is not part of the name.
+    let mut from: u64 = 1u64;
+    if n > 2u64 {
+        if is_preposition(line, ws, wl, 1u64) {
+            from = 2u64;
+        }
+    }
+    let cnt: u64 = n -% from;
+    let plen: u64 = join_words(line, ws, wl, from, cnt, phrase);
+    let text: Slice<u8> = phrase[0..plen];
+    let e: u64 = find_entry(place, PLACE_NAMES, text, PLACE_CAP);
+    if e >= PLACE_CAP {
+        put_reply(reply, R_NO_WAY, NONE, NONE);
+        quote_span(ws, wl, from, cnt, reply);
+        return;
+    }
+    let who: u64 = place.owner[e];
+    if who < DIRS {
+        go_dir(g, loc, state, who, reply);
+        return;
+    }
+    // A room by name: the way from here that leads there.
+    if who < PLACE_ROOM || who >= PLACE_ROOM +% ROOMS {
+        put_reply(reply, R_NO_WAY, NONE, NONE);
+        return;
+    }
+    let target: u64 = who -% PLACE_ROOM;
+    let mut d: u64 = 0u64;
+    while d < DIRS {
+        let x: u8 = exit_of(g.room, d);
+        if x >= b'0' {
+            if x <= b'9' {
+                if (x -% b'0') as u64 == target {
+                    go_dir(g, loc, state, d, reply);
+                    return;
+                }
+            }
+        }
+        d = d +% 1u64;
+    }
+    put_reply(reply, R_NO_WAY, NONE, NONE);
+}
+
+// "dial 1871": the safe takes four digits.
+fn do_code(line: Slice<u8>, ws: Slice<u64>, wl: Slice<u64>, n: u64,
+           loc: inout MutSlice<u8>, state: inout MutSlice<u8>, phrase: inout MutSlice<u8>, reply: inout Reply) -> void effect(pure)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(n >= 2u64)
+    requires(n <= MAX_WORDS)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(phrase.len >= PHRASE_CAP)
+{
+    // The safe has to be in view, which moving the painting brings about.
+    if loc[SAFE] == HIDDEN {
+        put_reply(reply, R_NO_SUCH, SAFE, NONE);
+        return;
+    }
+    let plen: u64 = join_words(line, ws, wl, 1u64, n -% 1u64, phrase);
+    let text: Slice<u8> = phrase[0..plen];
+    let v: i64 = str::str_parse_u64(text);
+    if v < 0i64 {
+        put_reply(reply, R_NO_SUCH, NONE, NONE);
+        quote_span(ws, wl, 1u64, n -% 1u64, reply);
+        return;
+    }
+    if (v as u64) != CODE {
+        put_reply(reply, R_CODE_WRONG, SAFE, NONE);
+        return;
+    }
+    if (state[SAFE] & IS_LOCKED) == IS_LOCKED {
+        state[SAFE] = state[SAFE] -% IS_LOCKED;
+    }
+    state[SAFE] = state[SAFE] | IS_OPEN;
+    put_reply(reply, R_CODE_OK, SAFE, NONE);
+}
+
+// What a verb does to a thing, with the tool when there is one.
+fn apply_verb(g: inout Game, loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+              props: Slice<u8>, lock: Slice<u8>, key: Slice<u8>, v: u64, t: u64, tool: u64, reply: inout Reply) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(props.len >= OBJECTS)
+    requires(lock.len >= OBJECTS)
+    requires(key.len >= OBJECTS)
+    requires(t < OBJECTS)
+{
+    if v == V_LOOK {
+        if t == BED {
+            if loc[CROWBAR] == HIDDEN {
+                loc[CROWBAR] = BEDROOM as u8;
+                put_reply(reply, R_REVEAL, BED, CROWBAR);
+                return;
+            }
+        }
+        put_reply(reply, R_LOOK, t, NONE);
+        return;
+    }
+    if v == V_READ {
+        if (props[t] & READABLE) == READABLE {
+            put_reply(reply, R_READ, t, NONE);
+        } else {
+            put_reply(reply, R_NOT_READABLE, t, NONE);
+        }
+        return;
+    }
+    if v == V_TAKE {
+        if (props[t] & TAKEABLE) != TAKEABLE {
+            put_reply(reply, R_NOT_TAKEABLE, t, NONE);
+            return;
+        }
+        if loc[t] == INVENTORY {
+            put_reply(reply, R_HAVE, t, NONE);
+            return;
+        }
+        loc[t] = INVENTORY;
+        put_reply(reply, R_TAKE, t, NONE);
+        return;
+    }
+    if v == V_DROP {
+        if loc[t] != INVENTORY {
+            put_reply(reply, R_NOT_HOLDING, t, NONE);
+            return;
+        }
+        loc[t] = g.room as u8;
+        put_reply(reply, R_DROP, t, NONE);
+        return;
+    }
+    if v == V_OPEN {
+        if (state[t] & IS_OPEN) == IS_OPEN {
+            put_reply(reply, R_ALREADY_OPEN, t, NONE);
+            return;
+        }
+        open_thing(g, loc, state, props, lock, key, t, tool, reply);
+        return;
+    }
+    if v == V_CLOSE {
+        if (props[t] & OPENABLE) != OPENABLE {
+            put_reply(reply, R_NOT_OPENABLE, t, NONE);
+            return;
+        }
+        if (state[t] & IS_OPEN) != IS_OPEN {
+            put_reply(reply, R_ALREADY_CLOSED, t, NONE);
+            return;
+        }
+        state[t] = state[t] -% IS_OPEN;
+        put_reply(reply, R_CLOSED, t, NONE);
+        return;
+    }
+    if v == V_UNLOCK {
+        unlock_thing(loc, state, lock, key, t, tool, reply);
+        return;
+    }
+    if v == V_PRY {
+        // Prying a nailed thing open is opening it; anything else is only unlocked.
+        if lock[t] == SHUT_BY_NAILS {
+            if (state[t] & IS_OPEN) != IS_OPEN {
+                open_thing(g, loc, state, props, lock, key, t, tool, reply);
+                return;
+            }
+        }
+        unlock_thing(loc, state, lock, key, t, tool, reply);
+        return;
+    }
+    if v == V_LIGHT {
+        light_thing(loc, state, props, t, tool, reply);
+        return;
+    }
+    if v == V_MOVE {
+        if (props[t] & MOVABLE) != MOVABLE {
+            put_reply(reply, R_NOT_MOVABLE, t, NONE);
+            return;
+        }
+        if t == PAINTING {
+            if loc[SAFE] == HIDDEN {
+                loc[SAFE] = g.room as u8;
+                put_reply(reply, R_REVEAL, PAINTING, SAFE);
+                return;
+            }
+        }
+        put_reply(reply, R_MOVED, t, NONE);
+        return;
+    }
+    if v == V_USE {
+        // "use X on Y" arrives as t = Y and tool = X; "use X" as tool = NONE.
+        if tool < OBJECTS {
+            let x: u64 = tool;
+            if lock[t] == SHUT_BY_KEY && key[t] != NO_KEY && (x as u8) == key[t] {
+                unlock_thing(loc, state, lock, key, t, x, reply);
+                return;
+            }
+            if lock[t] == SHUT_BY_NAILS && x == CROWBAR {
+                unlock_thing(loc, state, lock, key, t, x, reply);
+                return;
+            }
+            if (props[t] & LIGHTABLE) == LIGHTABLE && x == MATCHES {
+                light_thing(loc, state, props, t, x, reply);
+                return;
+            }
+            put_reply(reply, R_USELESS, x, t);
+            return;
+        }
+        // "use candle": the thing itself, if it can be lit; otherwise, on what?
+        if (props[t] & LIGHTABLE) == LIGHTABLE {
+            light_thing(loc, state, props, t, NONE, reply);
+            return;
+        }
+        put_reply(reply, R_WHAT, V_USE, t);
+    }
+}
+
+// `light X`: the candle, with the matches in the pack.
+fn light_thing(loc: Slice<u8>, state: inout MutSlice<u8>, props: Slice<u8>, t: u64, tool: u64, reply: inout Reply) -> void effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(props.len >= OBJECTS)
+    requires(t < OBJECTS)
+{
+    if (props[t] & LIGHTABLE) != LIGHTABLE {
+        put_reply(reply, R_NOT_LIGHTABLE, t, NONE);
+        return;
+    }
+    if (state[t] & IS_LIT) == IS_LIT {
+        put_reply(reply, R_LIT, t, NONE);
+        return;
+    }
+    // The matches have to be held; naming them as the tool counts when they are.
+    let mut have: bool = false;
+    if tool == MATCHES {
+        have = true;
+    }
+    if loc[MATCHES] == INVENTORY {
+        have = true;
+    }
+    if !have {
+        put_reply(reply, R_NO_MATCHES, t, NONE);
+        return;
+    }
+    state[t] = state[t] | IS_LIT;
+    put_reply(reply, R_LIT, t, NONE);
+}
+
+// The way out, as a script: the lines the demo and the tests type.
+const WALKTHROUGH: Slice<u8> = "go north
+open cupboard
+take candle
+take matches
+light candle
+go down
+go up
+go south
+go up
+examine bed
+take crowbar
+go down
+go north
+go down
+pry crate
+take brass key
+go up
+go south
+go east
+open desk
+read letter
+read logbook
+examine painting
+move painting
+enter 1871
+take iron key
+go west
+unlock front door
+go south";
+
+// How many lines a text has.
+fn line_count(text: Slice<u8>) -> u64 effect(pure) {
+    let mut n: u64 = 0u64;
+    if text.len > 0u64 {
+        n = 1u64;
+    }
+    for i in 0..text.len {
+        if text[i] == b'\n' {
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+// Where line `k` of a text starts; the end of the text when there are fewer lines.
+fn line_start(text: Slice<u8>, k: u64) -> u64 effect(pure)
+    ensures(result <= text.len)
+{
+    let mut i: u64 = 0u64;
+    let mut n: u64 = 0u64;
+    while i < text.len {
+        if n >= k {
+            return i;
+        }
+        if text[i] == b'\n' {
+            n = n +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return text.len;
+}
+
+// Line `k` of a text, without its newline; empty when there are fewer lines.
+fn line_n(text: Slice<u8>, k: u64) -> Slice<u8> effect(pure)
+    ensures(result.len <= text.len)
+{
+    let from: u64 = line_start(text, k);
+    let mut to: u64 = from;
+    while to < text.len {
+        if text[to] == b'\n' {
+            break;
+        }
+        to = to +% 1u64;
+    }
+    if to < from {
+        return text[0..0];
+    }
+    if to > text.len {
+        return text[0..0];
+    }
+    return text[from..to];
+}
+
+// One command through the whole of the game: what the parser made of it.
+@verify(checked)
+fn run(cmd: Slice<u8>, g: inout Game, loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+       props: Slice<u8>, lock: Slice<u8>, key: Slice<u8>,
+       obj: Names, verb: Names, place: Names, reply: inout Reply,
+       ws: inout MutSlice<u64>, wl: inout MutSlice<u64>, phrase: inout MutSlice<u8>) -> u64 effect(pure)
+    requires(loc.len >= OBJECTS)
+    requires(state.len >= OBJECTS)
+    requires(props.len >= OBJECTS)
+    requires(lock.len >= OBJECTS)
+    requires(key.len >= OBJECTS)
+    requires(obj.start.len >= OBJ_CAP)
+    requires(obj.len.len >= OBJ_CAP)
+    requires(obj.owner.len >= OBJ_CAP)
+    requires(obj.next.len >= OBJ_CAP)
+    requires(verb.start.len >= VERB_CAP)
+    requires(verb.len.len >= VERB_CAP)
+    requires(verb.owner.len >= VERB_CAP)
+    requires(verb.next.len >= VERB_CAP)
+    requires(place.start.len >= PLACE_CAP)
+    requires(place.len.len >= PLACE_CAP)
+    requires(place.owner.len >= PLACE_CAP)
+    requires(place.next.len >= PLACE_CAP)
+    requires(ws.len >= MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(phrase.len >= PHRASE_CAP)
+{
+    execute(cmd, g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase);
+    return reply.code;
+}
+
+@test
+fn test_tables_find_names_by_hash() -> u64 effect(pure) {
+    arena mem(131072u64) {
+        let os: MutSlice<u64> = mem.alloc_slice::<u64>(OBJ_CAP);
+        let ol: MutSlice<u64> = mem.alloc_slice::<u64>(OBJ_CAP);
+        let oo: MutSlice<u64> = mem.alloc_slice::<u64>(OBJ_CAP);
+        let on: MutSlice<u64> = mem.alloc_slice::<u64>(OBJ_CAP);
+        let mut om: hashmap::HashMap64 = hashmap::hm_new(mem, MAP_CAP);
+        let vs: MutSlice<u64> = mem.alloc_slice::<u64>(VERB_CAP);
+        let vl: MutSlice<u64> = mem.alloc_slice::<u64>(VERB_CAP);
+        let vo: MutSlice<u64> = mem.alloc_slice::<u64>(VERB_CAP);
+        let vn: MutSlice<u64> = mem.alloc_slice::<u64>(VERB_CAP);
+        let mut vm: hashmap::HashMap64 = hashmap::hm_new(mem, MAP_CAP);
+        let ps: MutSlice<u64> = mem.alloc_slice::<u64>(PLACE_CAP);
+        let pl: MutSlice<u64> = mem.alloc_slice::<u64>(PLACE_CAP);
+        let po: MutSlice<u64> = mem.alloc_slice::<u64>(PLACE_CAP);
+        let pn: MutSlice<u64> = mem.alloc_slice::<u64>(PLACE_CAP);
+        let mut pm: hashmap::HashMap64 = hashmap::hm_new(mem, MAP_CAP);
+        if !build_names(OBJ_NAMES, os, ol, oo, on, om, OBJ_CAP) { return 1u64; }
+        if !build_names(VERB_NAMES, vs, vl, vo, vn, vm, VERB_CAP) { return 2u64; }
+        if !build_names(PLACE_NAMES, ps, pl, po, pn, pm, PLACE_CAP) { return 3u64; }
+        // The maps hold one slot per distinct name: "door", "key" and "closet" are
+        // each two things's name and share theirs.
+        if om.len != 68u64 { return 4u64; }
+        if vm.len != 59u64 { return 5u64; }
+        if pm.len != 24u64 { return 6u64; }
+        let obj: Names = Names { start: os, len: ol, owner: oo, next: on, map: om };
+        let verb: Names = Names { start: vs, len: vl, owner: vo, next: vn, map: vm };
+        let place: Names = Names { start: ps, len: pl, owner: po, next: pn, map: pm };
+        // A name with one owner.
+        let e: u64 = find_entry(obj, OBJ_NAMES, "crowbar", OBJ_CAP);
+        if e >= OBJ_CAP || oo[e] != CROWBAR { return 7u64; }
+        // "key" belongs to both keys, and only to them: the chain holds both entries.
+        let k: u64 = find_entry(obj, OBJ_NAMES, "key", OBJ_CAP);
+        if k >= OBJ_CAP { return 8u64; }
+        let mut seen_iron: bool = false;
+        let mut seen_brass: bool = false;
+        let mut cur: u64 = k;
+        let mut guard: u64 = 0u64;
+        while guard < OBJ_CAP {
+            if cur >= OBJ_CAP { break; }
+            if entry_text_eq(OBJ_NAMES, os[cur], ol[cur], "key") {
+                if oo[cur] == IRON_KEY { seen_iron = true; }
+                if oo[cur] == BRASS_KEY { seen_brass = true; }
+            }
+            cur = on[cur];
+            guard = guard +% 1u64;
+        }
+        if !seen_iron || !seen_brass { return 9u64; }
+        // The same word for two things in different rooms.
+        let c: u64 = find_entry(obj, OBJ_NAMES, "closet", OBJ_CAP);
+        if c >= OBJ_CAP { return 10u64; }
+        if oo[c] != CUPBOARD && oo[c] != 20u64 { return 11u64; }
+        // Unknown names, and a name that is only part of another.
+        if find_entry(obj, OBJ_NAMES, "sword", OBJ_CAP) < OBJ_CAP { return 12u64; }
+        if find_entry(obj, OBJ_NAMES, "brass ke", OBJ_CAP) < OBJ_CAP { return 13u64; }
+        // The hash tells names apart, case included; the parser lowers case itself.
+        if find_entry(obj, OBJ_NAMES, "Crowbar", OBJ_CAP) < OBJ_CAP { return 14u64; }
+        // Verbs and places.
+        let t: u64 = find_entry(verb, VERB_NAMES, "take", VERB_CAP);
+        if t >= VERB_CAP || vo[t] != V_TAKE { return 15u64; }
+        let x: u64 = find_entry(verb, VERB_NAMES, "x", VERB_CAP);
+        if x >= VERB_CAP || vo[x] != V_LOOK { return 16u64; }
+        let h: u64 = find_entry(verb, VERB_NAMES, "hint", VERB_CAP);
+        if h >= VERB_CAP || vo[h] != V_HINT_WORD { return 17u64; }
+        let hp: u64 = find_entry(verb, VERB_NAMES, "help", VERB_CAP);
+        if hp >= VERB_CAP || vo[hp] != V_HELP { return 18u64; }
+        let n: u64 = find_entry(place, PLACE_NAMES, "north", PLACE_CAP);
+        if n >= PLACE_CAP || po[n] != NORTH { return 19u64; }
+        let kt: u64 = find_entry(place, PLACE_NAMES, "kitchen", PLACE_CAP);
+        if kt >= PLACE_CAP || po[kt] != PLACE_ROOM +% KITCHEN { return 20u64; }
+        if find_entry(place, PLACE_NAMES, "cellar door", PLACE_CAP) < PLACE_CAP { return 21u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_parser_cuts_and_joins() -> u64 effect(pure) {
+    arena mem(4096u64) {
+        let ws: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_WORDS);
+        let wl: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_WORDS);
+        let phrase: MutSlice<u8> = mem.alloc_slice::<u8>(PHRASE_CAP);
+        let line: Slice<u8> = "  take   the BRASS key ";
+        let n: u64 = split_words(line, ws, wl);
+        if n != 4u64 { return 1u64; }
+        if !str::str_eq(word_at(line, ws, wl, 0u64), "take") { return 2u64; }
+        if !str::str_eq(word_at(line, ws, wl, 1u64), "the") { return 3u64; }
+        if !str::str_eq(word_at(line, ws, wl, 2u64), "BRASS") { return 4u64; }
+        if !str::str_eq(word_at(line, ws, wl, 3u64), "key") { return 5u64; }
+        if word_at(line, ws, wl, 4u64).len != 0u64 { return 6u64; }
+        let plen: u64 = join_words(line, ws, wl, 1u64, 3u64, phrase);
+        if plen != 9u64 { return 7u64; }
+        if !str::str_eq(phrase[0..plen], "brass key") { return 8u64; }
+        // More words than the table holds: the rest is left out, and nothing overflows.
+        let many: Slice<u8> = "a b c d e f g h i j k";
+        if split_words(many, ws, wl) != MAX_WORDS { return 9u64; }
+        // A phrase longer than its buffer stops at the buffer's end.
+        let big: Slice<u8> = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+        let bs: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_WORDS);
+        let bl: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_WORDS);
+        if split_words(big, bs, bl) != 1u64 { return 10u64; }
+        let blen: u64 = join_words(big, bs, bl, 0u64, 1u64, phrase);
+        if blen != PHRASE_CAP { return 11u64; }
+        // Nothing, and only spaces.
+        if split_words("   ", ws, wl) != 0u64 { return 12u64; }
+        if split_words("the a an", ws, wl) != 3u64 { return 20u64; }
+        if join_words("the a an", ws, wl, 0u64, 3u64, phrase) != 0u64 { return 13u64; }
+        // The walkthrough has one command per line.
+        if line_count(WALKTHROUGH) != 29u64 { return 14u64; }
+        if !str::str_eq(line_n(WALKTHROUGH, 0u64), "go north") { return 15u64; }
+        if !str::str_eq(line_n(WALKTHROUGH, 14u64), "pry crate") { return 16u64; }
+        if !str::str_eq(line_n(WALKTHROUGH, 28u64), "go south") { return 17u64; }
+        if line_n(WALKTHROUGH, 29u64).len != 0u64 { return 18u64; }
+        if line_start(WALKTHROUGH, 1u64) != 9u64 { return 19u64; }
+    }
+    return 0u64;
+}
+
+// The rules of the cottage, line by line, up to the way out and past a restart.
+@verify(checked)
+@test
+fn test_the_cottage() -> u64 effect(pure) {
+    arena mem(131072u64) {
+        let loc: MutSlice<u8> = mem.alloc_slice::<u8>(OBJECTS);
+        let state: MutSlice<u8> = mem.alloc_slice::<u8>(OBJECTS);
+        let props: MutSlice<u8> = mem.alloc_slice::<u8>(OBJECTS);
+        let lock: MutSlice<u8> = mem.alloc_slice::<u8>(OBJECTS);
+        let key: MutSlice<u8> = mem.alloc_slice::<u8>(OBJECTS);
+        let ws: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_WORDS);
+        let wl: MutSlice<u64> = mem.alloc_slice::<u64>(MAX_WORDS);
+        let phrase: MutSlice<u8> = mem.alloc_slice::<u8>(PHRASE_CAP);
+        let cmdbuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        let mut ok: u64 = 0u64;
+        let obj: Names = make_table(mem, OBJ_NAMES, OBJ_CAP, ok);
+        if ok == 0u64 { return 1u64; }
+        let verb: Names = make_table(mem, VERB_NAMES, VERB_CAP, ok);
+        if ok == 0u64 { return 1u64; }
+        let place: Names = make_table(mem, PLACE_NAMES, PLACE_CAP, ok);
+        if ok == 0u64 { return 1u64; }
+        let mut g: Game = Game { room: 0u64, moves: 0u64, over: 0u64 };
+        let mut reply: Reply = Reply { code: 0u64, a: 0u64, b: 0u64, text_start: 0u64, text_len: 0u64 };
+        reset_game(g, loc, state, props, lock, key);
+        if g.room != HALL || loc[CROWBAR] != HIDDEN || loc[SAFE] != HIDDEN { return 2u64; }
+        if loc[CANDLE] != INSIDE +% (CUPBOARD as u8) || lock[CRATE] != SHUT_BY_NAILS { return 3u64; }
+        if progress(loc, state) != 0u64 { return 4u64; }
+        if obj.map.len != 68u64 || verb.map.len != 59u64 || place.map.len != 24u64 { return 5u64; }
+
+        // Out of the hall: the front door is locked, and nothing else is a way out.
+        if run("go south", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_DOOR_LOCKED { return 10u64; }
+        if run("s", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_DOOR_LOCKED { return 11u64; }
+        if run("open front door", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_LOCKED { return 12u64; }
+        if run("take door", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NOT_TAKEABLE { return 13u64; }
+        if run("west", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_WAY { return 14u64; }
+        if run("go to the moon", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_WAY { return 15u64; }
+        if run("dance", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_DONT_KNOW { return 16u64; }
+        if reply.text_len != 5u64 { return 17u64; }
+        if run("look", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_ROOM { return 18u64; }
+        if run("x coat", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_LOOK { return 19u64; }
+        if reply.a != 1u64 { return 20u64; }
+        if run("take sword", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_SUCH { return 21u64; }
+        if run("inventory", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_PACK { return 22u64; }
+        // Ten commands counted; the one nobody understands is free.
+        if g.moves != 10u64 { return 23u64; }
+
+        // The kitchen: the cupboard, the candle, the matches, the light.
+        if run("north", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 30u64; }
+        if g.room != KITCHEN { return 31u64; }
+        if run("take candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_SUCH { return 32u64; }
+        if run("open closet", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_OPEN { return 33u64; }
+        if reply.a != CUPBOARD { return 34u64; }
+        if run("open cupboard", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_ALREADY_OPEN { return 35u64; }
+        if run("take the candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_TAKE { return 36u64; }
+        if loc[CANDLE] != INVENTORY { return 37u64; }
+        if run("take wax", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_HAVE { return 38u64; }
+        if run("light candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_MATCHES { return 39u64; }
+        if run("pick up the matches", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_TAKE { return 40u64; }
+        if run("light candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_LIT { return 41u64; }
+        if (state[CANDLE] & IS_LIT) != IS_LIT { return 42u64; }
+        if progress(loc, state) != 1u64 { return 43u64; }
+        if run("open back door", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NOT_OPENABLE { return 44u64; }
+
+        // The cellar is dark without the light.
+        if run("drop candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_DROP { return 45u64; }
+        if run("d", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 46u64; }
+        if g.room != CELLAR { return 47u64; }
+        if run("look", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_DARK { return 48u64; }
+        if run("open crate", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_DARK { return 49u64; }
+        if run("inventory", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_PACK { return 50u64; }
+        if run("u", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 51u64; }
+        if run("take candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_TAKE { return 52u64; }
+        if run("go down", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 53u64; }
+        if run("look", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_ROOM { return 54u64; }
+        if run("examine crate", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_LOOK { return 55u64; }
+        if run("open crate", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NAILED { return 56u64; }
+        if run("unlock crate", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NAILED { return 57u64; }
+        if run("take brass key", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_SUCH { return 58u64; }
+        if run("go to kitchen", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 59u64; }
+
+        // The bedroom: the crowbar under the bed, the wardrobe that stays shut.
+        if run("go south", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 60u64; }
+        if run("go up", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 61u64; }
+        if run("take crowbar", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_SUCH { return 62u64; }
+        if run("examine bed", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_REVEAL { return 63u64; }
+        if reply.a != BED || reply.b != CROWBAR || loc[CROWBAR] != BEDROOM as u8 { return 64u64; }
+        if run("examine bed", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_LOOK { return 65u64; }
+        if run("take crowbar", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_TAKE { return 66u64; }
+        if progress(loc, state) != 2u64 { return 67u64; }
+        if run("open wardrobe", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_STUFFED { return 68u64; }
+        if run("open closet", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_STUFFED { return 69u64; }
+        if run("move bed", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NOT_MOVABLE { return 70u64; }
+
+        // Back to the cellar with the crowbar: the crate, and the key in it.
+        if run("go down", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 71u64; }
+        if run("go to the kitchen", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 72u64; }
+        if run("go cellar", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 73u64; }
+        if run("open crate with crowbar", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_PRIED { return 74u64; }
+        if reply.a != CRATE || reply.b != CROWBAR { return 75u64; }
+        if (state[CRATE] & IS_OPEN) != IS_OPEN { return 76u64; }
+        if run("take key", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_TAKE { return 77u64; }
+        if reply.a != BRASS_KEY || loc[BRASS_KEY] != INVENTORY { return 78u64; }
+        if progress(loc, state) != 3u64 { return 79u64; }
+
+        // The study: the desk, the letter, the logbook, the painting, the safe.
+        if run("go up", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 80u64; }
+        if run("go south", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 81u64; }
+        if run("east", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 82u64; }
+        if run("open desk", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_UNLOCK_OPEN { return 83u64; }
+        if reply.a != DESK || reply.b != BRASS_KEY { return 84u64; }
+        if run("read letter", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_READ { return 85u64; }
+        if run("read logbook", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_READ { return 86u64; }
+        if reply.a != SHELF { return 87u64; }
+        if run("read painting", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NOT_READABLE { return 88u64; }
+        if run("dial 1871", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NO_SUCH { return 89u64; }
+        if run("look at the painting", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_LOOK { return 90u64; }
+        if reply.a != PAINTING { return 91u64; }
+        if run("move painting", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_REVEAL { return 92u64; }
+        if reply.b != SAFE || loc[SAFE] != STUDY as u8 { return 93u64; }
+        if run("open safe", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NEED_CODE { return 94u64; }
+        if run("enter 1234", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_CODE_WRONG { return 95u64; }
+        if run("dial 1871", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_CODE_OK { return 96u64; }
+        if (state[SAFE] & IS_OPEN) != IS_OPEN { return 97u64; }
+        // Both keys are in view now: "key" alone will not do.
+        if run("take key", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_AMBIGUOUS { return 98u64; }
+        if run("take iron", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_TAKE { return 99u64; }
+        if reply.a != IRON_KEY { return 100u64; }
+        if progress(loc, state) != 6u64 { return 101u64; }
+        if run("use brass key on desk", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NOT_LOCKED { return 102u64; }
+        if run("use crowbar on desk", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_USELESS { return 103u64; }
+        if run("use iron key", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WHAT { return 104u64; }
+
+        // Out.
+        if run("go west", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_WENT { return 110u64; }
+        if run("unlock door with iron key", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_UNLOCK { return 111u64; }
+        if reply.a != DOOR || reply.b != IRON_KEY { return 112u64; }
+        if progress(loc, state) != 7u64 { return 113u64; }
+        if g.over != 0u64 { return 114u64; }
+        if run("go south", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_ESCAPED { return 115u64; }
+        if g.over != 1u64 { return 116u64; }
+        let won_in: u64 = g.moves;
+        // Nothing more happens after the way out.
+        if run("look", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase) != R_NOTHING { return 117u64; }
+        if g.moves != won_in { return 118u64; }
+
+        // Again, from the top: the way out in 29 commands.
+        reset_game(g, loc, state, props, lock, key);
+        if g.over != 0u64 || g.room != HALL || loc[IRON_KEY] != INSIDE +% (SAFE as u8) { return 120u64; }
+        let lines: u64 = line_count(WALKTHROUGH);
+        let mut k: u64 = 0u64;
+        while k < lines {
+            if g.over > 0u64 { return 200u64; }
+            let text: Slice<u8> = line_n(WALKTHROUGH, k);
+            if text.len > cmdbuf.len {
+                return 201u64;
+            }
+            for j in 0..text.len {
+                cmdbuf[j] = text[j];
+            }
+            let cmd: Slice<u8> = cmdbuf[0..text.len];
+            let code: u64 = run(cmd, g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase);
+            if k == 23u64 {
+                // "move painting" shows the safe.
+                if code != R_REVEAL || reply.b != SAFE { return 300u64 +% k; }
+            }
+            if k == 24u64 {
+                // "dial 1871" opens it.
+                if code != R_CODE_OK { return 300u64 +% k; }
+            }
+            if code == R_NO_SUCH || code == R_DONT_KNOW || code == R_AMBIGUOUS || code == R_DARK || code == R_WHAT {
+                return 300u64 +% k;
+            }
+            k = k +% 1u64;
+        }
+        if g.over != 1u64 || g.moves != 29u64 || reply.code != R_ESCAPED { return 202u64; }
+        if progress(loc, state) != 7u64 { return 203u64; }
+    }
+    return 0u64;
+}

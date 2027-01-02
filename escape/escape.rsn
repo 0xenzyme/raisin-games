@@ -1,0 +1,1402 @@
+// Raisin (.rsn) Escape — a text escape room for the terminal.
+//
+// Usage:
+//   raisin build escape/escape.rsn -o /tmp/escape --cpu scalar
+//   scripts/play.sh /tmp/escape [play|demo|solve]
+//
+// Everything in the cottage has a name, and the game is finding things by theirs:
+// "take brass key", "open crate with crowbar", "go north". `demo` types the way out by
+// itself; `solve` runs it without a terminal, prints the move count and exits 0.
+//
+// The screen is a text buffer: `render` appends what came of a command to it and the main
+// loop writes that out. The tests read the buffer instead of a terminal.
+
+module raisin_escape;
+
+import stdlib::os;
+import stdlib::str;
+import ./escape_core as core;
+import ../common/term as term;
+
+// The rooms, `|`-separated, in the core's numbering.
+const ROOM_TEXT: Slice<u8> = "The hall of the keeper's cottage. A heavy front door bars the way south. Doorways lead north to the kitchen and east to the study, and a stair climbs up to the bedroom.|A cold stove, a scrubbed pine table, a cupboard on the wall. The back door is boarded shut and the window painted. Worn steps go down to the cellar; the hall is south.|A desk under the window, a bookshelf along one wall, a painting of a ship in a storm. The hall is west.|Damp stone and the smell of tar. A crate stands against the wall. The steps go back up.|A straw bed, a wardrobe with a lead-stuffed keyhole, a mirror gone cloudy. The stair goes down.";
+
+const ROOM_NAME: Slice<u8> = "Hall|Kitchen|Study|Cellar|Bedroom";
+
+// The things as the screen names them: with an article when listed, with "the" in a
+// sentence, and what a look at them shows.
+const THING_A: Slice<u8> = "a heavy front door|a coat on a hook|a cold stove|a scrubbed pine table|a box of matches|a cupboard|a candle|the boarded back door|a painted window|worn steps|a desk|a letter|a bookshelf|a painting of a ship|a steel safe|an iron key|a nailed crate|a brass key|a straw bed|a crowbar|a wardrobe";
+
+const THING_THE: Slice<u8> = "the front door|the coat|the stove|the table|the matches|the cupboard|the candle|the back door|the window|the steps|the desk|the letter|the bookshelf|the painting|the safe|the iron key|the crate|the brass key|the bed|the crowbar|the wardrobe";
+
+const THING_LOOK: Slice<u8> = "Oak, iron-bound. The keyhole is big enough for a heavy key.|Oilskin, years old. The pockets are empty.|Cold for years; the ash in it is grey through.|Scrubbed pale. The matches lie on it.|A box of matches, half full.|Painted green, with a latch.|A stub of tallow candle.|Boarded shut from the inside. The nails have rusted into the frame.|Painted shut. Grey light comes through.|Worn stone steps, going down into the dark.|A keeper's desk. The drawer has a small keyhole.|A letter, dated the first of May.|Rows of log books. The last one lies open.|A ship in a storm, the light behind it. It hangs a little crooked.|A steel safe set into the wall, with a four-digit dial.|Heavy, and black with iron.|Pine boards, nailed shut.|Small and yellow. It looks as if it would fit a drawer.|A straw mattress on a pine frame.|A length of iron with a flattened end.|Big and dark, and the keyhole is stuffed with lead.";
+
+// What there is to read, where there is anything.
+const READ_TEXT: Slice<u8> = "|||||||||||'The combination is the year the light was first lit. An old man forgets; a lighthouse does not.'|'First lit in 1871. The keeper came to the point the same spring.'|||||||||";
+
+// The hints, one per step of the way out, in the order the steps come.
+const HINTS: Slice<u8> = "The cellar is pitch dark. The kitchen might hold something to burn, and something to light it with.|Upstairs, the bed looks lumpy. Examine it.|Down in the cellar the crate is nailed shut. A crowbar would do it.|The desk in the study wants a small key. Something in the crate, perhaps.|The painting in the study hangs crooked. Try to move it.|The safe wants four digits. The letter in the desk and the logbook on the shelf together give the number.|The iron key from the safe opens the front door.|Open the front door and walk out.";
+
+const HELP_1: Slice<u8> = "Commands: look [at a thing], take, drop, open, close, unlock [with a key], pry, light, move,\n";
+const HELP_2: Slice<u8> = "read, use [on another thing], go somewhere (north, south, east, west, up, down),\n";
+const HELP_3: Slice<u8> = "inventory, hint, restart, quit. Things answer to any of their names; 'the' and 'a' are ignored.\n";
+
+// The longest line the player may type.
+const LINE_MAX: u64 = 60u64;
+
+// The room the screen is written into: more than the longest room takes.
+const OUT_CAP: u64 = 4096u64;
+
+// Appends text to the buffer, stopping at its end.
+@verify(checked)
+fn put(buf: MutSlice<u8>, pos: u64, text: Slice<u8>) -> u64 effect(pure) {
+    let mut i: u64 = 0u64;
+    while i < text.len {
+        if pos + i >= buf.len {
+            break;
+        }
+        buf[pos + i] = text[i];
+        i = i +% 1u64;
+    }
+    return pos + i;
+}
+
+@verify(checked)
+fn put_line(buf: MutSlice<u8>, start: u64, text: Slice<u8>) -> u64 effect(pure) {
+    let mut pos: u64 = start;
+    pos = put(buf, pos, text);
+    pos = put(buf, pos, "\n");
+    return pos;
+}
+
+const DIGITS: Slice<u8> = "0123456789";
+
+// A number in decimal, appended like `put`.
+@verify(checked)
+fn put_u64(buf: MutSlice<u8>, start: u64, v: u64) -> u64 effect(pure) {
+    let mut pos: u64 = start;
+    let mut pw: u64 = 1u64;
+    let lim: u64 = v / 10u64;
+    while pw <= lim {
+        pw = pw *% 10u64;
+    }
+    let mut rem: u64 = v;
+    while pw > 0u64 {
+        let d: u64 = rem / pw;
+        pos = put(buf, pos, DIGITS[d..(d +% 1u64)]);
+        rem = rem -% (d *% pw);
+        pw = pw / 10u64;
+    }
+    return pos;
+}
+
+// The `k`-th `|`-separated entry of a text; empty when there is none.
+@verify(checked)
+fn entry(blob: Slice<u8>, k: u64) -> Slice<u8> effect(pure) {
+    let mut i: u64 = 0u64;
+    let mut n: u64 = 0u64;
+    let mut from: u64 = 0u64;
+    while i < blob.len {
+        if blob[i] == b'|' {
+            if n == k {
+                return blob[from..i];
+            }
+            n = n +% 1u64;
+            from = i +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    if n == k {
+        return blob[from..blob.len];
+    }
+    return blob[0..0];
+}
+
+// A name from THING_A without its article.
+@verify(checked)
+fn bare(text: Slice<u8>) -> Slice<u8> effect(pure) {
+    if text.len >= 4u64 {
+        if text[0] == b't' && text[1] == b'h' && text[2] == b'e' && text[3] == b' ' {
+            return text[4..text.len];
+        }
+    }
+    if text.len >= 3u64 {
+        if text[0] == b'a' && text[1] == b'n' && text[2] == b' ' {
+            return text[3..text.len];
+        }
+    }
+    if text.len >= 2u64 {
+        if text[0] == b'a' && text[1] == b' ' {
+            return text[2..text.len];
+        }
+    }
+    return text;
+}
+
+const UPPER: Slice<u8> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+// A name from a table, starting a sentence: its first letter in capitals.
+@verify(checked)
+fn put_cap(buf: MutSlice<u8>, start: u64, names: Slice<u8>, t: u64) -> u64 effect(pure) {
+    let mut pos: u64 = start;
+    let text: Slice<u8> = entry(names, t);
+    if text.len == 0u64 {
+        return pos;
+    }
+    let first: u8 = text[0];
+    if first >= b'a' && first <= b'z' {
+        let k: u64 = (first - b'a') as u64;
+        if k + 1u64 <= UPPER.len {
+            pos = put(buf, pos, UPPER[k..(k + 1u64)]);
+        }
+        if text.len > 1u64 {
+            pos = put(buf, pos, text[1..text.len]);
+        }
+        return pos;
+    }
+    pos = put(buf, pos, text);
+    return pos;
+}
+
+// How many things are inside a thing.
+@verify(checked)
+fn count_inside(c: u64, loc: Slice<u8>) -> u64 effect(pure) {
+    let mut n: u64 = 0u64;
+    for o in 0..core::OBJECTS {
+        if o >= loc.len {
+            break;
+        }
+        if loc[o] == core::INSIDE +% (c as u8) {
+            n = n +% 1u64;
+        }
+    }
+    return n;
+}
+
+// What an open thing holds, after "Inside: ".
+@verify(checked)
+fn put_contents(buf: MutSlice<u8>, start: u64, c: u64, loc: Slice<u8>) -> u64 effect(pure) {
+    let mut pos: u64 = start;
+    let mut any: bool = false;
+    for o in 0..core::OBJECTS {
+        if o >= loc.len {
+            break;
+        }
+        if loc[o] == core::INSIDE +% (c as u8) {
+            if any {
+                pos = put(buf, pos, ", ");
+            } else {
+                pos = put(buf, pos, "Inside: ");
+                any = true;
+            }
+            pos = put(buf, pos, entry(THING_A, o));
+        }
+    }
+    if any {
+        pos = put_line(buf, pos, ".");
+    } else {
+        pos = put_line(buf, pos, "It is empty.");
+    }
+    return pos;
+}
+
+// What a thing shows when looked at, with how it stands.
+@verify(checked)
+fn describe(buf: MutSlice<u8>, start: u64, t: u64, loc: Slice<u8>, state: Slice<u8>, props: Slice<u8>) -> u64 effect(pure)
+    requires(loc.len >= core::OBJECTS)
+    requires(state.len >= core::OBJECTS)
+    requires(props.len >= core::OBJECTS)
+{
+    let mut pos: u64 = start;
+    if t >= core::OBJECTS {
+        return pos;
+    }
+    pos = put_line(buf, pos, entry(THING_LOOK, t));
+    if (props[t] & core::LIGHTABLE) == core::LIGHTABLE {
+        if (state[t] & core::IS_LIT) == core::IS_LIT {
+            pos = put_line(buf, pos, "It burns with a small, steady flame.");
+        }
+    }
+    if (props[t] & core::OPENABLE) == core::OPENABLE {
+        if (state[t] & core::IS_LOCKED) == core::IS_LOCKED {
+            if (props[t] & core::CONTAINER) == core::CONTAINER {
+                pos = put_line(buf, pos, "It is shut, and locked.");
+            }
+        } else {
+            if (state[t] & core::IS_OPEN) == core::IS_OPEN {
+                if (props[t] & core::CONTAINER) == core::CONTAINER {
+                    pos = put_line(buf, pos, "It stands open.");
+                    pos = put_contents(buf, pos, t, loc);
+                }
+            }
+        }
+    }
+    return pos;
+}
+
+const DIR_NAME: Slice<u8> = "north|south|east|west|up|down";
+
+// The room and what lies in it.
+@verify(checked)
+fn show_room(buf: MutSlice<u8>, start: u64, room: u64, loc: Slice<u8>, state: Slice<u8>) -> u64 effect(pure)
+    requires(loc.len >= core::OBJECTS)
+    requires(state.len >= core::OBJECTS)
+{
+    let mut pos: u64 = start;
+    if room >= core::ROOMS {
+        return pos;
+    }
+    if !core::can_see(room, loc, state) {
+        pos = put_line(buf, pos, "It is pitch black. You can't see a thing.");
+        return pos;
+    }
+    pos = put_line(buf, pos, "");
+    pos = put_line(buf, pos, entry(ROOM_NAME, room));
+    pos = put_line(buf, pos, entry(ROOM_TEXT, room));
+    // What lies here.
+    let mut any: bool = false;
+    for o in 0..core::OBJECTS {
+        if o >= loc.len {
+            break;
+        }
+        if loc[o] == (room as u8) {
+            if any {
+                pos = put(buf, pos, ", ");
+            } else {
+                pos = put(buf, pos, "You see: ");
+                any = true;
+            }
+            pos = put(buf, pos, entry(THING_A, o));
+        }
+    }
+    if any {
+        pos = put_line(buf, pos, ".");
+    }
+    // What the open things here hold, when they hold anything.
+    for o in 0..core::OBJECTS {
+        if o >= loc.len {
+            break;
+        }
+        if loc[o] == (room as u8) {
+            if (state[o] & core::IS_OPEN) == core::IS_OPEN {
+                if count_inside(o, loc) > 0u64 {
+                    pos = put_cap(buf, pos, THING_THE, o);
+                    pos = put(buf, pos, " holds: ");
+                    pos = put_holdings(buf, pos, o, loc);
+                }
+            }
+        }
+    }
+    // The ways out.
+    let mut exits: u64 = 0u64;
+    let mut d: u64 = 0u64;
+    while d < core::DIRS {
+        if room < core::ROOMS {
+            let x: u8 = core::exit_of(room, d);
+            if x != b'-' {
+                if exits > 0u64 {
+                    pos = put(buf, pos, ", ");
+                } else {
+                    pos = put(buf, pos, "Ways out: ");
+                }
+                exits = exits +% 1u64;
+                pos = put(buf, pos, entry(DIR_NAME, d));
+            }
+        }
+        d = d +% 1u64;
+    }
+    if exits > 0u64 {
+        pos = put_line(buf, pos, ".");
+    }
+    return pos;
+}
+
+// The things inside an open thing, on one line.
+@verify(checked)
+fn put_holdings(buf: MutSlice<u8>, start: u64, c: u64, loc: Slice<u8>) -> u64 effect(pure) {
+    let mut pos: u64 = start;
+    let mut any: bool = false;
+    for o in 0..core::OBJECTS {
+        if o >= loc.len {
+            break;
+        }
+        if loc[o] == core::INSIDE +% (c as u8) {
+            if any {
+                pos = put(buf, pos, ", ");
+            }
+            any = true;
+            pos = put(buf, pos, entry(THING_A, o));
+        }
+    }
+    if !any {
+        pos = put(buf, pos, "nothing");
+    }
+    pos = put_line(buf, pos, ".");
+    return pos;
+}
+
+// The pack.
+@verify(checked)
+fn put_pack(buf: MutSlice<u8>, start: u64, loc: Slice<u8>, state: Slice<u8>) -> u64 effect(pure)
+    requires(loc.len >= core::OBJECTS)
+    requires(state.len >= core::OBJECTS)
+{
+    let mut pos: u64 = start;
+    let mut any: bool = false;
+    for o in 0..core::OBJECTS {
+        if o >= loc.len {
+            break;
+        }
+        if loc[o] == core::INVENTORY {
+            if any {
+                pos = put(buf, pos, ", ");
+            } else {
+                pos = put(buf, pos, "You are carrying: ");
+                any = true;
+            }
+            pos = put(buf, pos, entry(THING_A, o));
+            if (state[o] & core::IS_LIT) == core::IS_LIT {
+                pos = put(buf, pos, " (lit)");
+            }
+        }
+    }
+    if !any {
+        pos = put(buf, pos, "You are carrying nothing.");
+    }
+    if any {
+        pos = put(buf, pos, ".");
+    }
+    pos = put_line(buf, pos, "");
+    return pos;
+}
+
+// The words of the line the reply points at.
+@verify(checked)
+fn quoted(line: Slice<u8>, reply: core::Reply) -> Slice<u8> effect(pure) {
+    let end: u64 = reply.text_start +% reply.text_len;
+    if reply.text_start > line.len {
+        return line[0..0];
+    }
+    if end > line.len {
+        return line[0..0];
+    }
+    if end < reply.text_start {
+        return line[0..0];
+    }
+    return line[reply.text_start..end];
+}
+
+// Writes what came of a command. Returns what the main loop should do next.
+@verify(checked)
+fn render(buf: MutSlice<u8>, start: u64, reply: core::Reply, line: Slice<u8>, g: core::Game, loc: Slice<u8>, state: Slice<u8>, props: Slice<u8>) -> u64 effect(pure)
+    requires(loc.len >= core::OBJECTS)
+    requires(state.len >= core::OBJECTS)
+    requires(props.len >= core::OBJECTS)
+{
+    let mut pos: u64 = start;
+    let code: u64 = reply.code;
+    let a: u64 = reply.a;
+    let b: u64 = reply.b;
+    if code == core::R_NOTHING {
+        return pos;
+    }
+    if code == core::R_DONT_KNOW {
+        pos = put(buf, pos, "I don't know how to '");
+        pos = put(buf, pos, quoted(line, reply));
+        pos = put_line(buf, pos, "'.");
+        return pos;
+    }
+    if code == core::R_NO_SUCH {
+        if reply.text_len == 0u64 {
+            // A thing that is there, but not found yet.
+            pos = put(buf, pos, "You see no ");
+            pos = put(buf, pos, bare(entry(THING_A, a)));
+            pos = put_line(buf, pos, " here.");
+            return pos;
+        }
+        pos = put(buf, pos, "You see no '");
+        pos = put(buf, pos, bare(quoted(line, reply)));
+        pos = put_line(buf, pos, "' here.");
+        return pos;
+    }
+    if code == core::R_AMBIGUOUS {
+        pos = put(buf, pos, "Which do you mean, ");
+        pos = put(buf, pos, entry(THING_A, a));
+        pos = put(buf, pos, " or ");
+        pos = put(buf, pos, entry(THING_A, b));
+        pos = put_line(buf, pos, "?");
+        return pos;
+    }
+    if code == core::R_DARK {
+        pos = put_line(buf, pos, "It is pitch black. You can't see a thing.");
+        return pos;
+    }
+    if code == core::R_WHAT {
+        if a == core::V_GO {
+            pos = put_line(buf, pos, "Go where?");
+        } else {
+            if a == core::V_USE {
+                pos = put(buf, pos, "Use ");
+                pos = put(buf, pos, entry(THING_THE, b));
+                pos = put_line(buf, pos, " on what?");
+            } else {
+                if a == core::V_CODE {
+                    pos = put_line(buf, pos, "Dial what? Four digits.");
+                } else {
+                    pos = put_line(buf, pos, "What do you mean?");
+                }
+            }
+        }
+        return pos;
+    }
+    if code == core::R_LOOK {
+        pos = describe(buf, pos, a, loc, state, props);
+        return pos;
+    }
+    if code == core::R_ROOM || code == core::R_WENT {
+        if code == core::R_WENT {
+            pos = put_line(buf, pos, "");
+        }
+        pos = show_room(buf, pos, a, loc, state);
+        return pos;
+    }
+    if code == core::R_TAKE {
+        pos = put(buf, pos, "You take ");
+        pos = put(buf, pos, entry(THING_A, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_HAVE {
+        pos = put(buf, pos, "You already have ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_NOT_TAKEABLE {
+        pos = put(buf, pos, "You can't take ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_DROP {
+        pos = put(buf, pos, "You drop ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_NOT_HOLDING {
+        pos = put(buf, pos, "You aren't holding ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_OPEN {
+        pos = put(buf, pos, "You open ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        pos = put_contents(buf, pos, a, loc);
+        return pos;
+    }
+    if code == core::R_UNLOCK_OPEN {
+        pos = put(buf, pos, "You unlock ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put(buf, pos, " with ");
+        pos = put(buf, pos, entry(THING_THE, b));
+        pos = put_line(buf, pos, " and open it.");
+        pos = put_contents(buf, pos, a, loc);
+        return pos;
+    }
+    if code == core::R_PRIED {
+        pos = put(buf, pos, "You pry ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put(buf, pos, " open with ");
+        pos = put(buf, pos, entry(THING_THE, b));
+        pos = put_line(buf, pos, ".");
+        pos = put_contents(buf, pos, a, loc);
+        return pos;
+    }
+    if code == core::R_UNLOCK {
+        pos = put(buf, pos, "You unlock ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put(buf, pos, " with ");
+        pos = put(buf, pos, entry(THING_THE, b));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_ALREADY_OPEN {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " is already open.");
+        return pos;
+    }
+    if code == core::R_ALREADY_CLOSED {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " is already closed.");
+        return pos;
+    }
+    if code == core::R_CLOSED {
+        pos = put(buf, pos, "You close ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_NOT_OPENABLE {
+        pos = put(buf, pos, "You can't open or close ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_LOCKED {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " is locked.");
+        return pos;
+    }
+    if code == core::R_STUFFED {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " is locked, and the keyhole is stuffed with lead.");
+        return pos;
+    }
+    if code == core::R_NEED_CODE {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " has a four-digit combination lock. (Dial the number.)");
+        return pos;
+    }
+    if code == core::R_NAILED {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " is nailed shut. You'd need something to pry it.");
+        return pos;
+    }
+    if code == core::R_NOT_LOCKED {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " isn't locked.");
+        return pos;
+    }
+    if code == core::R_LIT {
+        pos = put_cap(buf, pos, THING_THE, a);
+        pos = put_line(buf, pos, " catches and burns.");
+        return pos;
+    }
+    if code == core::R_NO_MATCHES {
+        pos = put_line(buf, pos, "You have nothing to light it with.");
+        return pos;
+    }
+    if code == core::R_NOT_LIGHTABLE {
+        pos = put(buf, pos, "You can't light ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_REVEAL {
+        if a == core::BED {
+            pos = put_line(buf, pos, "Something long and dark lies underneath the bed: a crowbar.");
+        } else {
+            pos = put_line(buf, pos, "Behind the painting, a steel safe is set into the wall.");
+        }
+        return pos;
+    }
+    if code == core::R_MOVED {
+        pos = put(buf, pos, "You straighten ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_NOT_MOVABLE {
+        pos = put(buf, pos, "You can't move ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_NO_WAY {
+        if reply.text_len > 0u64 {
+            pos = put(buf, pos, "There is no '");
+            pos = put(buf, pos, bare(quoted(line, reply)));
+            pos = put_line(buf, pos, "' to go to from here.");
+        } else {
+            pos = put_line(buf, pos, "You can't go that way.");
+        }
+        return pos;
+    }
+    if code == core::R_DOOR_LOCKED {
+        pos = put_line(buf, pos, "The front door is locked.");
+        return pos;
+    }
+    if code == core::R_PACK {
+        pos = put_pack(buf, pos, loc, state);
+        return pos;
+    }
+    if code == core::R_READ {
+        let text: Slice<u8> = entry(READ_TEXT, a);
+        if text.len == 0u64 {
+            pos = put(buf, pos, "There is nothing to read on ");
+            pos = put(buf, pos, entry(THING_THE, a));
+            pos = put_line(buf, pos, ".");
+        } else {
+            pos = put_line(buf, pos, text);
+        }
+        return pos;
+    }
+    if code == core::R_NOT_READABLE {
+        pos = put(buf, pos, "There is nothing to read on ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_CODE_OK {
+        pos = put_line(buf, pos, "The dial stops four times, and the safe clicks open.");
+        pos = put_contents(buf, pos, core::SAFE, loc);
+        return pos;
+    }
+    if code == core::R_CODE_WRONG {
+        pos = put_line(buf, pos, "The dial stops, but nothing clicks. Wrong number.");
+        return pos;
+    }
+    if code == core::R_USELESS {
+        pos = put(buf, pos, "You can't use ");
+        pos = put(buf, pos, entry(THING_THE, a));
+        pos = put(buf, pos, " on ");
+        pos = put(buf, pos, entry(THING_THE, b));
+        pos = put_line(buf, pos, ".");
+        return pos;
+    }
+    if code == core::R_HELP {
+        pos = put(buf, pos, HELP_1);
+        pos = put(buf, pos, HELP_2);
+        pos = put(buf, pos, HELP_3);
+        return pos;
+    }
+    if code == core::R_HINT {
+        if a < 8u64 {
+            pos = put_line(buf, pos, entry(HINTS, a));
+        }
+        return pos;
+    }
+    if code == core::R_RESTART {
+        return pos;
+    }
+    if code == core::R_QUIT {
+        return pos;
+    }
+    if code == core::R_ESCAPED {
+        pos = put_line(buf, pos, "");
+        pos = put_line(buf, pos, "You push the front door open and step out into the morning light.");
+        pos = put(buf, pos, "You escaped in ");
+        pos = put_u64(buf, pos, g.moves);
+        pos = put_line(buf, pos, " moves.");
+        return pos;
+    }
+    return pos;
+}
+
+// The first byte of argument `idx`: 0 when there is none.
+@verify(checked)
+fn arg_byte(idx: u64, abuf: inout MutSlice<u8>) -> u8 effect(io) {
+    if os::arg_count() <= idx {
+        return 0u8;
+    }
+    let n: i64 = os::arg_copy(idx, abuf);
+    if n <= 0i64 {
+        return 0u8;
+    }
+    return abuf[0];
+}
+
+// One line from the keyboard, in lower case, echoed as it is typed. Returns its length,
+// or -1 when the player presses Esc.
+@verify(checked)
+fn read_line(kbuf: inout MutSlice<u8>, line: inout MutSlice<u8>) -> i64 effect(io)
+    requires(kbuf.len >= 3)
+    requires(line.len >= LINE_MAX)
+{
+    let mut n: u64 = 0u64;
+    let mut done: bool = false;
+    while !done {
+        let key: u64 = term::wait_char(kbuf);
+        if key == term::KEY_QUIT {
+            return -1i64;
+        }
+        if key == term::KEY_CONFIRM {
+            done = true;
+        } else {
+            if key == term::KEY_BACKSPACE {
+                if n > 0u64 {
+                    n = n -% 1u64;
+                    let _w: i64 = os::stdout_write("\x08 \x08");
+                }
+            } else {
+                if key >= 32u64 && key < 127u64 {
+                    if n < LINE_MAX {
+                        line[n] = (key as u8) | 32u8;
+                        let _w: i64 = os::stdout_write(line[n..(n +% 1u64)]);
+                        n = n +% 1u64;
+                    }
+                }
+            }
+        }
+    }
+    let _n: i64 = os::stdout_write("\n");
+    return n as i64;
+}
+
+// Types line `k` of the walkthrough as if the player had, and leaves it in `line`.
+// Returns its length, or -1 when the walkthrough is over.
+@verify(checked)
+fn type_script_line(k: u64, line: inout MutSlice<u8>) -> i64 effect(io) {
+    let text: Slice<u8> = core::line_n(core::WALKTHROUGH, k);
+    if text.len == 0u64 || text.len > line.len {
+        return -1i64;
+    }
+    let _w: i64 = os::stdout_write("\n> ");
+    let _w2: i64 = os::stdout_write(text);
+    let _w3: i64 = os::stdout_write("\n");
+    let mut j: u64 = 0u64;
+    while j < text.len {
+        line[j] = text[j];
+        j = j +% 1u64;
+    }
+    return text.len as i64;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    arena mem(262144u64) {
+        let loc: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let state: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let props: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let lock: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let key: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let ws: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_WORDS);
+        let wl: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_WORDS);
+        let phrase: MutSlice<u8> = mem.alloc_slice::<u8>(core::PHRASE_CAP);
+        let line: MutSlice<u8> = mem.alloc_slice::<u8>(core::PHRASE_CAP);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(OUT_CAP);
+        let kbuf: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        let abuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        // The three tables, from the arena.
+        let mut ok: u64 = 0u64;
+        let obj: core::Names = core::make_table(mem, core::OBJ_NAMES, core::OBJ_CAP, ok);
+        if ok == 0u64 {
+            let _e: i64 = os::stderr_write("escape: the names of the things do not fit their table\n");
+            return 2u64;
+        }
+        let verb: core::Names = core::make_table(mem, core::VERB_NAMES, core::VERB_CAP, ok);
+        if ok == 0u64 {
+            let _e: i64 = os::stderr_write("escape: the names of the verbs do not fit their table\n");
+            return 2u64;
+        }
+        let place: core::Names = core::make_table(mem, core::PLACE_NAMES, core::PLACE_CAP, ok);
+        if ok == 0u64 {
+            let _e: i64 = os::stderr_write("escape: the names of the places do not fit their table\n");
+            return 2u64;
+        }
+        let mut g: core::Game = core::Game { room: 0u64, moves: 0u64, over: 0u64 };
+        let mut reply: core::Reply = core::Reply { code: 0u64, a: 0u64, b: 0u64, text_start: 0u64, text_len: 0u64 };
+        core::reset_game(g, loc, state, props, lock, key);
+
+        // play, demo or solve.
+        let mode: u8 = arg_byte(1u64, abuf);
+        let demo: bool = mode == b'd';
+        let solve: bool = mode == b's';
+
+        if solve {
+            // The way out, without a screen: every line of the walkthrough, counted.
+            let lines: u64 = core::line_count(core::WALKTHROUGH);
+            let mut k: u64 = 0u64;
+            let mut ok: bool = true;
+            while k < lines {
+                if g.over > 0u64 {
+                    ok = false;
+                    break;
+                }
+                let text: Slice<u8> = core::line_n(core::WALKTHROUGH, k);
+                if text.len == 0u64 || text.len > line.len {
+                    ok = false;
+                    break;
+                }
+                let mut j: u64 = 0u64;
+                while j < text.len {
+                    line[j] = text[j];
+                    j = j +% 1u64;
+                }
+                core::execute(line[0..text.len], g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase);
+                if reply.code == core::R_NO_SUCH || reply.code == core::R_DONT_KNOW || reply.code == core::R_AMBIGUOUS || reply.code == core::R_DARK || reply.code == core::R_WHAT {
+                    ok = false;
+                    break;
+                }
+                k = k +% 1u64;
+            }
+            let mut pos: u64 = 0u64;
+            if ok && g.over == 1u64 {
+                pos = put(out, pos, "escape solve: escaped in ");
+                pos = put_u64(out, pos, g.moves);
+                pos = put(out, pos, " moves\n");
+            } else {
+                pos = put(out, pos, "escape solve: FAILED at line ");
+                pos = put_u64(out, pos, k);
+                pos = put(out, pos, "\n");
+            }
+            let _w: i64 = os::stdout_write(out[0..pos]);
+            if ok && g.over == 1u64 {
+                return 0u64;
+            }
+            return 1u64;
+        }
+
+        if term::raw_mode(true) != 0i64 {
+            let _e: i64 = os::stderr_write("escape: needs a terminal on stdin, e.g. scripts/play.sh /tmp/escape\n");
+            return 2u64;
+        }
+        let _hide: i64 = os::stdout_write("\x1b[2J\x1b[?25l");
+        let mut pos: u64 = 0u64;
+        pos = put_line(out, pos, "RAISIN ESCAPE");
+        pos = put_line(out, pos, "You wake on the floor of the keeper's cottage. The front door is locked and the");
+        pos = put_line(out, pos, "keeper is gone. Find your way out. (Type 'help' for the commands.)");
+        pos = show_room(out, pos, g.room, loc, state);
+        let _w0: i64 = os::stdout_write(out[0..pos]);
+
+        let mut quit: bool = false;
+        // The demo types the walkthrough once; the player goes round until leaving, and
+        // every round after the first starts with the hall on the screen.
+        let mut script_line: u64 = 0u64;
+        let mut round: u64 = 0u64;
+        while !quit {
+            core::reset_game(g, loc, state, props, lock, key);
+            if round > 0u64 {
+                pos = show_room(out, 0u64, g.room, loc, state);
+                let _w1: i64 = os::stdout_write(out[0..pos]);
+            }
+            round = round +% 1u64;
+            let mut leave: bool = false;
+            while !quit && !leave {
+                let mut got: i64 = 0i64;
+                if demo {
+                    got = type_script_line(script_line, line);
+                    if got < 0i64 {
+                        quit = true;
+                        break;
+                    }
+                    script_line = script_line +% 1u64;
+                } else {
+                    let _p: i64 = os::stdout_write("\n> ");
+                    got = read_line(kbuf, line);
+                    if got < 0i64 {
+                        quit = true;
+                        break;
+                    }
+                }
+                let n: u64 = got as u64;
+                core::execute(line[0..n], g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase);
+                pos = render(out, 0u64, reply, line[0..n], g, loc, state, props);
+                let _w: i64 = os::stdout_write(out[0..pos]);
+                if reply.code == core::R_QUIT {
+                    quit = true;
+                    break;
+                }
+                if reply.code == core::R_RESTART {
+                    let _b: i64 = os::stdout_write("You are back at the start.\n");
+                    leave = true;
+                }
+                if reply.code == core::R_ESCAPED {
+                    if demo {
+                        quit = true;
+                        break;
+                    }
+                    let _q: i64 = os::stdout_write("Enter to play again, q to leave.\n");
+                    let key2: u64 = term::wait_char(kbuf);
+                    if key2 == term::KEY_QUIT || key2 == (b'q' as u64) {
+                        quit = true;
+                    } else {
+                        if key2 == term::KEY_CONFIRM || key2 == (b'r' as u64) || key2 == (b'R' as u64) {
+                            leave = true;
+                        } else {
+                            quit = true;
+                        }
+                    }
+                }
+            }
+            if demo {
+                quit = true;
+            }
+        }
+
+        let _raw_off: i64 = term::raw_mode(false);
+        let _show: i64 = os::stdout_write("\x1b[?25h\n");
+    }
+    return 0u64;
+}
+
+// Whether `text` occurs in the first `n` bytes of `buf`.
+@verify(checked)
+fn find_text(buf: Slice<u8>, n: u64, text: Slice<u8>) -> bool effect(pure) {
+    let mut at: u64 = 0u64;
+    while at + text.len <= n {
+        let mut same: bool = true;
+        for i in 0..text.len {
+            if buf[at + i] != text[i] {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+        at = at +% 1u64;
+    }
+    return false;
+}
+
+// One command through the game and onto the screen, as the main loop runs it. What
+// `render` wrote is in `out[0..result]`. The command goes through `line`, which is
+// also the core's scratch; the tables are what the core asks of them.
+@verify(checked)
+fn play_cmd(cmd: Slice<u8>, g: inout core::Game, loc: inout MutSlice<u8>, state: inout MutSlice<u8>,
+            props: Slice<u8>, lock: Slice<u8>, key: Slice<u8>,
+            obj: core::Names, verb: core::Names, place: core::Names, reply: inout core::Reply,
+            ws: inout MutSlice<u64>, wl: inout MutSlice<u64>, phrase: inout MutSlice<u8>,
+            line: inout MutSlice<u8>, out: MutSlice<u8>) -> u64 effect(pure)
+    requires(cmd.len > 0u64)
+    requires(cmd.len <= line.len)
+    requires(loc.len >= core::OBJECTS)
+    requires(state.len >= core::OBJECTS)
+    requires(props.len >= core::OBJECTS)
+    requires(lock.len >= core::OBJECTS)
+    requires(key.len >= core::OBJECTS)
+    requires(obj.start.len >= core::OBJ_CAP)
+    requires(obj.len.len >= core::OBJ_CAP)
+    requires(obj.owner.len >= core::OBJ_CAP)
+    requires(obj.next.len >= core::OBJ_CAP)
+    requires(verb.start.len >= core::VERB_CAP)
+    requires(verb.len.len >= core::VERB_CAP)
+    requires(verb.owner.len >= core::VERB_CAP)
+    requires(verb.next.len >= core::VERB_CAP)
+    requires(place.start.len >= core::PLACE_CAP)
+    requires(place.len.len >= core::PLACE_CAP)
+    requires(place.owner.len >= core::PLACE_CAP)
+    requires(place.next.len >= core::PLACE_CAP)
+    requires(ws.len >= core::MAX_WORDS)
+    requires(wl.len == ws.len)
+    requires(phrase.len >= core::PHRASE_CAP)
+    ensures(result <= out.len)
+    ensures(line.len >= cmd.len)
+    ensures(loc.len >= core::OBJECTS)
+    ensures(state.len >= core::OBJECTS)
+    ensures(ws.len >= core::MAX_WORDS)
+    ensures(wl.len == ws.len)
+    ensures(phrase.len >= core::PHRASE_CAP)
+{
+    for j in 0..cmd.len {
+        line[j] = cmd[j];
+    }
+    core::execute(line[0..cmd.len], g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase);
+    let n: u64 = render(out, 0u64, reply, line[0..cmd.len], g, loc, state, props);
+    if n > out.len {
+        return out.len;
+    }
+    return n;
+}
+
+// Every thing has its three names, every room its two, and the tables end where the
+// core's counts do.
+@test
+fn test_the_text_tables_match_the_things() -> u64 effect(pure) {
+    for t in 0..core::OBJECTS {
+        if entry(THING_A, t).len == 0u64 {
+            return 1u64;
+        }
+        if entry(THING_THE, t).len == 0u64 {
+            return 2u64;
+        }
+        if entry(THING_LOOK, t).len == 0u64 {
+            return 3u64;
+        }
+    }
+    if entry(THING_A, core::OBJECTS).len != 0u64 {
+        return 4u64;
+    }
+    if entry(THING_THE, core::OBJECTS).len != 0u64 {
+        return 5u64;
+    }
+    if entry(THING_LOOK, core::OBJECTS).len != 0u64 {
+        return 6u64;
+    }
+    for r in 0..core::ROOMS {
+        if entry(ROOM_TEXT, r).len == 0u64 {
+            return 7u64;
+        }
+        if entry(ROOM_NAME, r).len == 0u64 {
+            return 8u64;
+        }
+    }
+    if entry(ROOM_TEXT, core::ROOMS).len != 0u64 {
+        return 9u64;
+    }
+    for d in 0..core::DIRS {
+        if entry(DIR_NAME, d).len == 0u64 {
+            return 10u64;
+        }
+    }
+    if !str::str_eq(entry(THING_THE, core::CROWBAR), "the crowbar") {
+        return 11u64;
+    }
+    if !str::str_eq(entry(THING_A, core::IRON_KEY), "an iron key") {
+        return 12u64;
+    }
+    if !str::str_eq(entry(DIR_NAME, 0u64), "north") {
+        return 13u64;
+    }
+    if !str::str_eq(entry(ROOM_NAME, core::BEDROOM), "Bedroom") {
+        return 14u64;
+    }
+    // A name without its article, for the sentences that have no room for one.
+    if !str::str_eq(bare(entry(THING_A, core::IRON_KEY)), "iron key") {
+        return 15u64;
+    }
+    if !str::str_eq(bare(entry(THING_A, 7u64)), "boarded back door") {
+        return 16u64;
+    }
+    if !str::str_eq(bare(entry(THING_A, 20u64)), "wardrobe") {
+        return 17u64;
+    }
+    return 0u64;
+}
+
+@test
+fn test_the_screen_shows_the_way_out() -> u64 effect(pure) {
+    arena mem(131072u64) {
+        let loc: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let state: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let props: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let lock: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let key: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let ws: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_WORDS);
+        let wl: MutSlice<u64> = mem.alloc_slice::<u64>(core::MAX_WORDS);
+        let phrase: MutSlice<u8> = mem.alloc_slice::<u8>(core::PHRASE_CAP);
+        let line: MutSlice<u8> = mem.alloc_slice::<u8>(core::PHRASE_CAP);
+        let cmdbuf: MutSlice<u8> = mem.alloc_slice::<u8>(core::PHRASE_CAP);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(OUT_CAP);
+        let mut ok: u64 = 0u64;
+        let obj: core::Names = core::make_table(mem, core::OBJ_NAMES, core::OBJ_CAP, ok);
+        if ok == 0u64 { return 1u64; }
+        let verb: core::Names = core::make_table(mem, core::VERB_NAMES, core::VERB_CAP, ok);
+        if ok == 0u64 { return 1u64; }
+        let place: core::Names = core::make_table(mem, core::PLACE_NAMES, core::PLACE_CAP, ok);
+        if ok == 0u64 { return 1u64; }
+        let mut g: core::Game = core::Game { room: 0u64, moves: 0u64, over: 0u64 };
+        let mut reply: core::Reply = core::Reply { code: 0u64, a: 0u64, b: 0u64, text_start: 0u64, text_len: 0u64 };
+        core::reset_game(g, loc, state, props, lock, key);
+        let mut pos: u64 = 0u64;
+
+        // The hall as the player first sees it.
+        pos = show_room(out, 0u64, g.room, loc, state);
+        if !find_text(out, pos, "Hall\n") {
+            return 10u64;
+        }
+        if !find_text(out, pos, "You see: a heavy front door, a coat on a hook.\n") {
+            return 11u64;
+        }
+        if !find_text(out, pos, "Ways out: north, south, east, up.\n") {
+            return 12u64;
+        }
+
+        // Replies: the thing at the start of its sentence, or without an article.
+        pos = play_cmd("open front door", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "The front door is locked.\n") {
+            return 13u64;
+        }
+        pos = play_cmd("take sword", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "You see no 'sword' here.\n") {
+            return 14u64;
+        }
+        // The safe is there, behind the painting, but not found yet: a thing that is
+        // no thing at all keeps its quotes, a thing not found yet loses its article.
+        pos = play_cmd("take safe", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "You see no 'safe' here.\n") {
+            return 150u64;
+        }
+        pos = play_cmd("dial 1871", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "You see no steel safe here.\n") {
+            return 15u64;
+        }
+        pos = play_cmd("dance", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "I don't know how to 'dance'.\n") {
+            return 16u64;
+        }
+        pos = play_cmd("go to the moon", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "There is no 'moon' to go to from here.\n") {
+            return 17u64;
+        }
+        pos = play_cmd("west", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "You can't go that way.\n") {
+            return 18u64;
+        }
+        pos = play_cmd("inventory", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "You are carrying nothing.\n") {
+            return 19u64;
+        }
+        pos = play_cmd("help", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "Commands: look [at a thing], take, drop, open, close, unlock [with a key], pry, light, move,\n") {
+            return 20u64;
+        }
+        pos = play_cmd("hint", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "The cellar is pitch dark. The kitchen might hold something to burn, and something to light it with.\n") {
+            return 21u64;
+        }
+        // Restart and quit print nothing; the main loop reads their codes.
+        pos = play_cmd("restart", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if reply.code != core::R_RESTART || pos != 0u64 {
+            return 22u64;
+        }
+        pos = play_cmd("quit", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if reply.code != core::R_QUIT || pos != 0u64 {
+            return 23u64;
+        }
+
+        // Into the dark, then with a light.
+        pos = play_cmd("north", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "Kitchen\n") {
+            return 30u64;
+        }
+        pos = play_cmd("go down", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "It is pitch black. You can't see a thing.\n") {
+            return 31u64;
+        }
+        pos = play_cmd("go up", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        pos = play_cmd("open cupboard", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "You open the cupboard.\nInside: a candle.\n") {
+            return 32u64;
+        }
+        pos = play_cmd("take candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        pos = play_cmd("take matches", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        pos = play_cmd("light candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "The candle catches and burns.\n") {
+            return 33u64;
+        }
+        pos = play_cmd("x candle", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "A stub of tallow candle.\nIt burns with a small, steady flame.\n") {
+            return 34u64;
+        }
+        pos = play_cmd("i", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "You are carrying: a box of matches, a candle (lit).\n") {
+            return 35u64;
+        }
+        pos = play_cmd("go down", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "Cellar\n") {
+            return 36u64;
+        }
+        if !find_text(out, pos, "You see: a nailed crate.\n") {
+            return 37u64;
+        }
+        // Back in the kitchen: the cupboard is open and empty, which is not worth a line.
+        pos = play_cmd("go up", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "Kitchen\n") {
+            return 38u64;
+        }
+        if find_text(out, pos, "holds") {
+            return 39u64;
+        }
+        pos = play_cmd("x cupboard", g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+        if !find_text(out, pos, "Painted green, with a latch.\nIt stands open.\nIt is empty.\n") {
+            return 40u64;
+        }
+
+        // The way out, as the demo types it: every reply lands on the screen.
+        core::reset_game(g, loc, state, props, lock, key);
+        let lines: u64 = core::line_count(core::WALKTHROUGH);
+        let mut k: u64 = 0u64;
+        while k < lines {
+            let text: Slice<u8> = core::line_n(core::WALKTHROUGH, k);
+            if text.len == 0u64 || text.len > cmdbuf.len {
+                return 70u64;
+            }
+            for j in 0..text.len {
+                cmdbuf[j] = text[j];
+            }
+            pos = play_cmd(cmdbuf[0..text.len], g, loc, state, props, lock, key, obj, verb, place, reply, ws, wl, phrase, line, out);
+            if k == 1u64 {
+                // "open cupboard"
+                if !find_text(out, pos, "You open the cupboard.\nInside: a candle.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 4u64 {
+                // "light candle", with the candle named first
+                if !find_text(out, pos, "The candle catches and burns.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 9u64 {
+                // "examine bed"
+                if !find_text(out, pos, "Something long and dark lies underneath the bed: a crowbar.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 14u64 {
+                // "pry crate"
+                if !find_text(out, pos, "You pry the crate open with the crowbar.\nInside: a brass key.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 19u64 {
+                // "open desk"
+                if !find_text(out, pos, "You unlock the desk with the brass key and open it.\nInside: a letter.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 20u64 {
+                // "read letter"
+                if !find_text(out, pos, "'The combination is the year the light was first lit. An old man forgets; a lighthouse does not.'\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 23u64 {
+                // "move painting"
+                if !find_text(out, pos, "Behind the painting, a steel safe is set into the wall.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 24u64 {
+                // "enter 1871"
+                if !find_text(out, pos, "The dial stops four times, and the safe clicks open.\nInside: an iron key.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k == 27u64 {
+                // "unlock front door"
+                if !find_text(out, pos, "You unlock the front door with the iron key.\n") {
+                    return 300u64 +% k;
+                }
+            }
+            if k +% 1u64 < lines {
+                if reply.code == core::R_QUIT || reply.code == core::R_RESTART || reply.code == core::R_ESCAPED {
+                    return 400u64 +% k;
+                }
+            }
+            k = k +% 1u64;
+        }
+        if reply.code != core::R_ESCAPED || g.moves != 29u64 {
+            return 71u64;
+        }
+        if !find_text(out, pos, "You push the front door open and step out into the morning light.\nYou escaped in 29 moves.\n") {
+            return 72u64;
+        }
+        if pos > OUT_CAP {
+            return 73u64;
+        }
+    }
+    return 0u64;
+}
+
+@test
+fn test_the_replies_the_way_out_does_not_reach() -> u64 effect(pure) {
+    arena mem(65536u64) {
+        let loc: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let state: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let props: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let lock: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let key: MutSlice<u8> = mem.alloc_slice::<u8>(core::OBJECTS);
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(OUT_CAP);
+        let line: MutSlice<u8> = mem.alloc_slice::<u8>(core::PHRASE_CAP);
+        let mut g: core::Game = core::Game { room: 0u64, moves: 0u64, over: 0u64 };
+        core::reset_game(g, loc, state, props, lock, key);
+        let blank: Slice<u8> = line[0..0];
+        let mut pos: u64 = 0u64;
+
+        let mut reply: core::Reply = core::Reply { code: core::R_AMBIGUOUS, a: core::BRASS_KEY, b: core::IRON_KEY, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, 0u64, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "Which do you mean, a brass key or an iron key?\n") {
+            return 2u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_WHAT, a: core::V_USE, b: core::DESK, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "Use the desk on what?\n") {
+            return 4u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_WHAT, a: core::V_GO, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "Go where?\n") {
+            return 6u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_STUFFED, a: 20u64, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "The wardrobe is locked, and the keyhole is stuffed with lead.\n") {
+            return 8u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_HAVE, a: core::CANDLE, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "You already have the candle.\n") {
+            return 10u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_NOT_HOLDING, a: core::MATCHES, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "You aren't holding the matches.\n") {
+            return 12u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_ALREADY_OPEN, a: core::CUPBOARD, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "The cupboard is already open.\n") {
+            return 14u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_NAILED, a: core::CRATE, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "The crate is nailed shut. You'd need something to pry it.\n") {
+            return 16u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_NEED_CODE, a: core::SAFE, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "The safe has a four-digit combination lock. (Dial the number.)\n") {
+            return 18u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_USELESS, a: core::CROWBAR, b: core::DESK, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "You can't use the crowbar on the desk.\n") {
+            return 20u64;
+        }
+
+        pos = 0u64;
+        reply = core::Reply { code: core::R_CODE_WRONG, a: core::SAFE, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if !find_text(out, pos, "The dial stops, but nothing clicks. Wrong number.\n") {
+            return 22u64;
+        }
+
+        // A room that is nowhere, and a reply that is nothing: the screen stays empty.
+        pos = show_room(out, 0u64, core::ROOMS, loc, state);
+        reply = core::Reply { code: core::R_NOTHING, a: core::NONE, b: core::NONE, text_start: 0u64, text_len: 0u64 };
+        pos = render(out, pos, reply, blank, g, loc, state, props);
+        if pos != 0u64 {
+            return 24u64;
+        }
+
+        // The number writer, on its own.
+        pos = put_u64(out, 0u64, 0u64);
+        pos = put(out, pos, " ");
+        pos = put_u64(out, pos, 1871u64);
+        pos = put_u64(out, pos, 18446744073709551615u64);
+        if !find_text(out, pos, "0 187118446744073709551615") {
+            return 25u64;
+        }
+
+        // Text that does not fit is cut at the end of the buffer, not past it.
+        let tiny: MutSlice<u8> = mem.alloc_slice::<u8>(8u64);
+        let cut: u64 = put(tiny, 0u64, "abcdefghijkl");
+        if cut != 8u64 || !find_text(tiny, cut, "abcdefgh") {
+            return 26u64;
+        }
+    }
+    return 0u64;
+}
