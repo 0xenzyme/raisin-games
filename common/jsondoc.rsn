@@ -1,0 +1,543 @@
+// A JSON reader and writer for the progress files the games keep, on the readers
+// and writers of `stdlib::json` (v1.0.1, #54).
+//
+// The reader builds no tree. It says where a value lies in the document, as a
+// start and an end, so that a game can read the numbers and strings it knows
+// and copy the rest of a file through unchanged when it writes the file back:
+// what a version does not understand survives it. Pure: the bytes come from
+// the caller.
+//
+// `len` is how many bytes of `doc` are the document, so that a file read into a
+// larger buffer needs no sub-slice. Every position asked about may be `len`,
+// which is past the document: where nothing is found, the position that was
+// asked about comes back unchanged, and no value is empty, so `end == at` means
+// there was none. The reader never writes to `doc`, and the writer never reads
+// the buffer it writes to, so a file may be read into one buffer and written
+// out of another, never both in one.
+//
+// The stdlib's functions are checked and promise nothing about what they
+// return, so a strict caller could not use them as they are; what is here is
+// their contracts: every position is brought back into [0, len], a number that
+// is not one, or is negative or 2^64 - 1, is NONE, and a writer that ran out of
+// room leaves the position at the end of the buffer.
+module game_jsondoc;
+
+import stdlib::json;
+
+// A number that is not one: for `number_at`, where 0 is a value.
+const NONE: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// ========================================================================= //
+// Reading
+// ========================================================================= //
+
+fn is_object(doc: Slice<u8>, len: u64, at: u64) -> bool effect(pure)
+    requires(doc.len >= len)
+    requires(at <= len)
+{
+    if at >= len {
+        return false;
+    }
+    return doc[at] == b'{';
+}
+
+fn is_array(doc: Slice<u8>, len: u64, at: u64) -> bool effect(pure)
+    requires(doc.len >= len)
+    requires(at <= len)
+{
+    if at >= len {
+        return false;
+    }
+    return doc[at] == b'[';
+}
+
+fn is_string(doc: Slice<u8>, len: u64, at: u64) -> bool effect(pure)
+    requires(doc.len >= len)
+    requires(at <= len)
+{
+    if at >= len {
+        return false;
+    }
+    return doc[at] == b'"';
+}
+
+// A digit or a minus sign: `number_at` says whether the rest of it is a number.
+fn is_number(doc: Slice<u8>, len: u64, at: u64) -> bool effect(pure)
+    requires(doc.len >= len)
+    requires(at <= len)
+{
+    if at >= len {
+        return false;
+    }
+    let c: u8 = doc[at];
+    return c == b'-' || (c >= b'0' && c <= b'9');
+}
+
+// Whether the bytes [at, end) of `doc` are `text`.
+fn text_is(doc: Slice<u8>, len: u64, at: u64, end: u64, text: Slice<u8>) -> bool effect(pure)
+    requires(doc.len >= len)
+    requires(at <= end)
+    requires(end <= len)
+{
+    if end - at != text.len {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i < text.len {
+        let p: u64 = at + i;
+        if p >= end {
+            return false;
+        }
+        if doc[p] != text[i] {
+            return false;
+        }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+// The first byte at or after `at` that is not whitespace; `len` when there is none.
+fn skip_ws(doc: Slice<u8>, len: u64, at: u64) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(at <= len)
+    ensures(result >= at)
+    ensures(result <= len)
+{
+    let p: u64 = json::json_skip_ws(doc, at, len);
+    if p < at || p > len {
+        return len;
+    }
+    return p;
+}
+
+// One past the value that starts at or after `at`: a string; an object or an
+// array up to the bracket that closes it; a number or one of the three literals,
+// each as RFC 8259 has it. `at` when there is none, it is malformed, or the
+// document ends first.
+fn value_end(doc: Slice<u8>, len: u64, at: u64) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(at <= len)
+    ensures(result <= len)
+{
+    let e: u64 = json::json_value_end(doc, at, len);
+    if e == json::JSON_NOT_FOUND || e > len || e < at {
+        return at;
+    }
+    return e;
+}
+
+// The number in [at, end): an integer that fits in 64 bits. NONE for anything
+// else, for a negative number, and for 2^64 - 1 itself, which is NONE. Fractions
+// and exponents are not progress.
+fn number_at(doc: Slice<u8>, len: u64, at: u64, end: u64) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(at <= end)
+    requires(end <= len)
+{
+    let r: json::JsonNumResult = json::json_number(doc, at, end);
+    if !r.ok || r.is_neg || r.val_u64 == NONE {
+        return NONE;
+    }
+    return r.val_u64;
+}
+
+// The bytes of the string whose opening quote is at `at`, with its escapes
+// decoded (`\"`, `\\`, `\n`, `\uXXXX` and the rest), into `out`: how many. 0 for
+// anything that is not a string, a malformed one, and one that does not fit.
+fn copy_string(doc: Slice<u8>, len: u64, at: u64, out: MutSlice<u8>) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(at <= len)
+    ensures(result <= out.len)
+{
+    if !is_string(doc, len, at) {
+        return 0u64;
+    }
+    let end: u64 = value_end(doc, len, at);
+    if end <= at {
+        return 0u64;
+    }
+    let n: i64 = json::json_string_copy(doc, at, end, out, 0u64);
+    if n < 0i64 {
+        return 0u64;
+    }
+    let got: u64 = n as u64;
+    if got > out.len {
+        return 0u64;
+    }
+    return got;
+}
+
+// The value of the first member of the object at `obj` whose key is `text`;
+// `obj` when there is none or the object is malformed.
+fn find_member(doc: Slice<u8>, len: u64, obj: u64, text: Slice<u8>) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(obj <= len)
+    ensures(result <= len)
+{
+    let sp: json::JsonSpan = json::json_member(doc, obj, len, text);
+    if !sp.found || sp.start >= len || sp.end > len || sp.start > sp.end {
+        return obj;
+    }
+    return sp.start;
+}
+
+// How many slots a position moved from `at`, checked against `limit` for the
+// checker: a loop-carried position is not known to lie between the two.
+fn slots_from(k: u64, at: u64, limit: u64) -> u64 effect(pure)
+    requires(at <= limit)
+    ensures(result <= limit)
+{
+    if k < at {
+        return 0u64;
+    }
+    if k > limit {
+        return 0u64;
+    }
+    return k - at;
+}
+
+// The numbers of the array at `arr`, in order, into `out` from its `at`-th
+// slot, while there are slots: how many were read, at most `out.len`. Stops at
+// the first member that is not a number.
+fn array_numbers_at(doc: Slice<u8>, len: u64, arr: u64, out: inout MutSlice<u64>, at: u64) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(arr <= len)
+    requires(at <= out.len)
+    ensures(result <= out.len)
+{
+    // The slot the next number goes into.
+    let mut k: u64 = at;
+    let mut i: u64 = 0u64;
+    while i < len {
+        if k >= out.len {
+            break;
+        }
+        let sp: json::JsonSpan = json::json_array_elem(doc, arr, len, i);
+        if !sp.found || sp.start >= len || sp.end > len || sp.start > sp.end {
+            break;
+        }
+        let v: u64 = number_at(doc, len, sp.start, sp.end);
+        if v == NONE {
+            break;
+        }
+        out[k] = v;
+        k = k +% 1u64;
+        i = i +% 1u64;
+    }
+    return slots_from(k, at, out.len);
+}
+
+// The numbers of the array at `arr`, in order, into `out` from its start: how
+// many were read.
+fn array_numbers(doc: Slice<u8>, len: u64, arr: u64, out: inout MutSlice<u64>) -> u64 effect(pure)
+    requires(doc.len >= len)
+    requires(arr <= len)
+    ensures(result <= out.len)
+{
+    return array_numbers_at(doc, len, arr, out, 0u64);
+}
+
+// Where the document's root value starts, when the whole of [0, len) is one
+// object or array with nothing but whitespace around it; `len` otherwise (no
+// value starts there).
+fn document(doc: Slice<u8>, len: u64) -> u64 effect(pure)
+    requires(doc.len >= len)
+    ensures(result <= len)
+{
+    let at: u64 = skip_ws(doc, len, 0u64);
+    if at >= len {
+        return len;
+    }
+    if !is_object(doc, len, at) && !is_array(doc, len, at) {
+        return len;
+    }
+    let end: u64 = value_end(doc, len, at);
+    if end <= at {
+        return len;
+    }
+    if skip_ws(doc, len, end) != len {
+        return len;
+    }
+    return at;
+}
+
+// ========================================================================= //
+// Writing
+// ========================================================================= //
+
+// The functions below append to `buf` from `pos` and return the new position,
+// which is never past the end: when the buffer is full, the position is its end.
+
+fn put_byte(buf: MutSlice<u8>, pos: u64, c: u8) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    ensures(result <= buf.len)
+{
+    if pos >= buf.len {
+        return buf.len;
+    }
+    buf[pos] = c;
+    return pos +% 1u64;
+}
+
+fn put_text(buf: MutSlice<u8>, pos: u64, text: Slice<u8>) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    ensures(result <= buf.len)
+{
+    let mut i: u64 = 0u64;
+    let mut at: u64 = pos;
+    while i < text.len {
+        if at >= buf.len {
+            return buf.len;
+        }
+        buf[at] = text[i];
+        at = at +% 1u64;
+        i = i +% 1u64;
+    }
+    return at;
+}
+
+// What a stdlib writer's count means for the position.
+fn moved(buf: MutSlice<u8>, pos: u64, n: i64) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    ensures(result <= buf.len)
+{
+    if n < 0i64 {
+        return buf.len;
+    }
+    let at: u64 = pos +% (n as u64);
+    if at > buf.len {
+        return buf.len;
+    }
+    return at;
+}
+
+// `v` in decimal.
+fn put_u64(buf: MutSlice<u8>, pos: u64, v: u64) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    ensures(result <= buf.len)
+{
+    return moved(buf, pos, json::json_put_u64(buf, pos, v));
+}
+
+// `text` in quotes, with a quote, a backslash or a control character escaped,
+// as `stdlib::json` writes it.
+fn put_string(buf: MutSlice<u8>, pos: u64, text: Slice<u8>) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    ensures(result <= buf.len)
+{
+    return moved(buf, pos, json::json_put_string(buf, pos, text));
+}
+
+// The members of the object at `obj`, into `buf` from `pos`, each as `"key"`
+// and its value as the value stands in the document, separated by commas, in
+// the stdlib's hand (`"key":value`); all but the one whose key is `text`. With
+// `lead`, a comma goes before the first member written, for a member that was
+// written before this call. A malformed object copies nothing. When the buffer
+// runs out the position is its end.
+fn copy_members_except(buf: MutSlice<u8>, pos: u64, doc: Slice<u8>, len: u64, obj: u64, text: Slice<u8>, lead: bool) -> u64 effect(pure)
+    requires(pos <= buf.len)
+    requires(doc.len >= len)
+    requires(obj <= len)
+    ensures(result <= buf.len)
+{
+    let n: i64 = json::json_copy_members_except(doc, obj, len, text, buf, pos, lead);
+    if n == -1i64 {
+        return pos;
+    }
+    return moved(buf, pos, n);
+}
+
+// ========================================================================= //
+// Tests
+// ========================================================================= //
+
+@test
+fn test_values_are_found() -> u64 effect(pure) {
+    let doc: Slice<u8> = "  {\"a\": [1, {\"b\": \"x\"}, \"q\\\"r\", 2], \"c\": true}  ";
+    if document(doc, doc.len) != 2u64 { return 1u64; }
+    if !is_object(doc, doc.len, 2u64) { return 2u64; }
+    if value_end(doc, doc.len, 2u64) != doc.len - 2u64 { return 3u64; }
+    // "a": an array with an object and a string with an escape in it.
+    let a: u64 = find_member(doc, doc.len, 2u64, "a");
+    if a == 2u64 || a + 24u64 > doc.len || !is_array(doc, doc.len, a) { return 4u64; }
+    if value_end(doc, doc.len, a) != 34u64 { return 5u64; }
+    let inner: u64 = a + 4u64;
+    let b: u64 = find_member(doc, doc.len, inner, "b");
+    if b == inner || !is_string(doc, doc.len, b) { return 6u64; }
+    if value_end(doc, doc.len, b) != 21u64 { return 7u64; }
+    // The escaped string is skipped over as one value.
+    if value_end(doc, doc.len, inner + 12u64) != inner + 18u64 { return 8u64; }
+    // "c": a literal.
+    let c: u64 = find_member(doc, doc.len, 2u64, "c");
+    let cend: u64 = value_end(doc, doc.len, c);
+    if c == 2u64 || c > cend || !text_is(doc, doc.len, c, cend, "true") { return 10u64; }
+    if find_member(doc, doc.len, 2u64, "zz") != 2u64 { return 11u64; }
+    // Whitespace before the object's bracket is allowed, as before a value.
+    let ws: Slice<u8> = " {\"k\" :  [ 1 ]}";
+    if find_member(ws, ws.len, 0u64, "k") != 9u64 { return 12u64; }
+    return 0u64;
+}
+
+@test
+fn test_values_that_are_not_there() -> u64 effect(pure) {
+    // Nothing, whitespace only, and a document with a second value after the first.
+    if document("", 0u64) != 0u64 { return 1u64; }
+    if document("  \n", 3u64) != 3u64 { return 2u64; }
+    if document("{} {}", 5u64) != 5u64 { return 3u64; }
+    if document("{\"a\": [1, 2}", 12u64) != 12u64 { return 4u64; }
+    if document("12", 2u64) != 2u64 { return 20u64; }
+    // Unterminated: a string, an object, an array.
+    let d0: Slice<u8> = "{\"a\": \"x";
+    if value_end(d0, d0.len, 6u64) != 6u64 { return 5u64; }
+    let d1: Slice<u8> = "{\"a\": 1";
+    if value_end(d1, d1.len, 0u64) != 0u64 { return 6u64; }
+    let d2: Slice<u8> = "[1, 2";
+    if value_end(d2, d2.len, 0u64) != 0u64 { return 7u64; }
+    // Objects that stop halfway: no colon, no value, no comma.
+    let d3: Slice<u8> = "{\"a\"}";
+    if find_member(d3, d3.len, 0u64, "a") != 0u64 { return 8u64; }
+    let d4: Slice<u8> = "{\"a\":";
+    if find_member(d4, d4.len, 0u64, "a") != 0u64 { return 9u64; }
+    let d5: Slice<u8> = "{\"a\": 1 \"b\": 2}";
+    if find_member(d5, d5.len, 0u64, "b") != 0u64 { return 10u64; }
+    // A number that is not one.
+    let m1: Slice<u8> = "12x";
+    if number_at(m1, m1.len, 0u64, 3u64) != NONE { return 11u64; }
+    let m2: Slice<u8> = "-1";
+    if number_at(m2, m2.len, 0u64, 2u64) != NONE { return 12u64; }
+    let m3: Slice<u8> = "1.5";
+    if number_at(m3, m3.len, 0u64, 3u64) != NONE { return 13u64; }
+    if number_at("", 0u64, 0u64, 0u64) != NONE { return 14u64; }
+    // A leading zero is not a number either, as RFC 8259 says.
+    let m9: Slice<u8> = "01";
+    if number_at(m9, m9.len, 0u64, 2u64) != NONE { return 19u64; }
+    // Twenty digits fit only while they stay below 2^64.
+    let m4: Slice<u8> = "18446744073709551614";
+    if number_at(m4, m4.len, 0u64, 20u64) != 18446744073709551614u64 { return 15u64; }
+    // 2^64 - 1 is NONE, so it reads as no number at all.
+    let m8: Slice<u8> = "18446744073709551615";
+    if number_at(m8, m8.len, 0u64, 20u64) != NONE { return 18u64; }
+    let m5: Slice<u8> = "18446744073709551616";
+    if number_at(m5, m5.len, 0u64, 20u64) != NONE { return 16u64; }
+    let m6: Slice<u8> = "99999999999999999999";
+    if number_at(m6, m6.len, 0u64, 20u64) != NONE { return 17u64; }
+    let m7: Slice<u8> = "123456789012345678901";
+    if number_at(m7, m7.len, 0u64, 21u64) != NONE { return 21u64; }
+    return 0u64;
+}
+
+@test
+fn test_numbers_and_strings_are_read() -> u64 effect(pure) {
+    if number_at("0", 1u64, 0u64, 1u64) != 0u64 { return 1u64; }
+    if number_at("123456789012345678901", 21u64, 0u64, 19u64) != 1234567890123456789u64 { return 2u64; }
+    arena mem(1024u64) {
+        let nums: MutSlice<u64> = mem.alloc_slice::<u64>(4u64);
+        let text: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let doc: Slice<u8> = " [ 7, 42 ,\"x\",9] ";
+        if array_numbers(doc, doc.len, 1u64, nums) != 2u64 { return 3u64; }
+        if nums[0] != 7u64 || nums[1] != 42u64 { return 4u64; }
+        if array_numbers(doc, doc.len, 1u64, nums[0..1u64]) != 1u64 { return 5u64; }
+        if array_numbers(doc, doc.len, 1u64, nums[0..0u64]) != 0u64 { return 6u64; }
+        if array_numbers_at(doc, doc.len, 1u64, nums, 2u64) != 2u64 { return 13u64; }
+        if nums[2] != 7u64 || nums[3] != 42u64 { return 14u64; }
+        if array_numbers_at(doc, doc.len, 1u64, nums, 3u64) != 1u64 { return 15u64; }
+        // A number that is not one ends the array for the reader.
+        let bad: Slice<u8> = "[1, -2, 3]";
+        if array_numbers(bad, bad.len, 0u64, nums) != 1u64 { return 16u64; }
+        let s: Slice<u8> = "{\"d\": \"2026-12-29\", \"e\": \"a\\\"b\"}";
+        let d: u64 = find_member(s, s.len, 0u64, "d");
+        if d == 0u64 { return 7u64; }
+        if copy_string(s, s.len, d, text) != 10u64 { return 8u64; }
+        if !text_is(text, text.len, 0u64, 10u64, "2026-12-29") { return 9u64; }
+        // An escape is decoded now.
+        let e: u64 = find_member(s, s.len, 0u64, "e");
+        if copy_string(s, s.len, e, text) != 3u64 { return 10u64; }
+        if !text_is(text, text.len, 0u64, 3u64, "a\"b") { return 17u64; }
+        if copy_string(s, s.len, d, text[0..4u64]) != 0u64 { return 11u64; }
+        if copy_string(s, s.len, 0u64, text) != 0u64 { return 12u64; }
+        // A key with an escape in it is still the key.
+        let k: Slice<u8> = "{\"a\\\"b\": 5}";
+        let kv: u64 = find_member(k, k.len, 0u64, "a\"b");
+        let ke: u64 = value_end(k, k.len, kv);
+        if kv == 0u64 || kv > ke || number_at(k, k.len, kv, ke) != 5u64 { return 18u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_a_file_is_written_and_read_back() -> u64 effect(pure) {
+    arena mem(1024u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(128u64);
+        let nums: MutSlice<u64> = mem.alloc_slice::<u64>(8u64);
+        let text: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        let mut at: u64 = put_text(buf, 0u64, "{\"best\": [");
+        at = put_u64(buf, at, 12u64);
+        at = put_text(buf, at, ", 0, ");
+        at = put_u64(buf, at, 18446744073709551614u64);
+        at = put_text(buf, at, "], \"day\": ");
+        at = put_string(buf, at, "2026-12-29");
+        at = put_text(buf, at, ", \"escaped\": ");
+        at = put_string(buf, at, "a\"b\\c\n");
+        at = put_byte(buf, at, b'}');
+        let want: Slice<u8> = "{\"best\": [12, 0, 18446744073709551614], \"day\": \"2026-12-29\", \"escaped\": \"a\\\"b\\\\c\\n\"}";
+        if at != want.len { return 1u64; }
+        if !text_is(buf, at, 0u64, at, want) { return 2u64; }
+        if document(buf, at) == at { return 3u64; }
+        let best: u64 = find_member(buf, at, 0u64, "best");
+        if best == 0u64 { return 4u64; }
+        if array_numbers(buf, at, best, nums) != 3u64 { return 5u64; }
+        if nums[0] != 12u64 || nums[1] != 0u64 || nums[2] != 18446744073709551614u64 { return 6u64; }
+        let day: u64 = find_member(buf, at, 0u64, "day");
+        if copy_string(buf, at, day, text) != 10u64 { return 7u64; }
+        let escaped: u64 = find_member(buf, at, 0u64, "escaped");
+        // Decoded, the string needs 6 bytes.
+        if copy_string(buf, at, escaped, text) != 6u64 { return 11u64; }
+        if !text_is(text, text.len, 0u64, 6u64, "a\"b\\c\n") { return 12u64; }
+        // A buffer too small: the position stops at its end.
+        if put_string(buf[0..3u64], 0u64, "abcdef") != 3u64 { return 9u64; }
+        if put_u64(buf[0..2u64], 0u64, 12345u64) != 2u64 { return 10u64; }
+        // The largest number, in full.
+        let big: MutSlice<u8> = buf[0..24u64];
+        if put_u64(big, 0u64, 18446744073709551614u64) != 20u64 { return 13u64; }
+        if !text_is(big, 20u64, 0u64, 20u64, "18446744073709551614") { return 14u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_members_are_copied_except_one() -> u64 effect(pure) {
+    arena mem(1024u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(128u64);
+        let doc: Slice<u8> = "{\"16x12/20\": 100, \"9x9/10\": 50, \"z\":[1, 2]}";
+        // The members before and after the skipped one, raw, in the stdlib's
+        // hand; then the new one.
+        let mut at: u64 = put_byte(buf, 0u64, b'{');
+        at = copy_members_except(buf, at, doc, doc.len, 0u64, "16x12/20", false);
+        at = put_text(buf, at, ", \"16x12/20\": 7}");
+        let want: Slice<u8> = "{\"9x9/10\":50,\"z\":[1, 2], \"16x12/20\": 7}";
+        if !text_is(buf, at, 0u64, at, want) { return 2u64; }
+        // Nothing skipped: every member, and the commas between them.
+        at = copy_members_except(buf, 0u64, doc, doc.len, 0u64, "", false);
+        let want2: Slice<u8> = "\"16x12/20\":100,\"9x9/10\":50,\"z\":[1, 2]";
+        if !text_is(buf, at, 0u64, at, want2) { return 4u64; }
+        // With a leading comma, for a member written before the call.
+        at = put_text(buf, 0u64, "{\"n\": [7]");
+        at = copy_members_except(buf, at, doc, doc.len, 0u64, "16x12/20", true);
+        at = put_byte(buf, at, b'}');
+        let want3: Slice<u8> = "{\"n\": [7],\"9x9/10\":50,\"z\":[1, 2]}";
+        if !text_is(buf, at, 0u64, at, want3) { return 6u64; }
+        // A key that is not there: every member.
+        at = copy_members_except(buf, 0u64, doc, doc.len, 0u64, "nope", false);
+        if !text_is(buf, at, 0u64, at, want2) { return 10u64; }
+        // A buffer that runs out: the position is its end, never past it.
+        at = copy_members_except(buf[0..10u64], 0u64, doc, doc.len, 0u64, "", false);
+        if at != 10u64 { return 7u64; }
+        // A malformed object copies nothing.
+        let bad: Slice<u8> = "{\"a\": 1 \"b\": 2}";
+        at = put_byte(buf, 0u64, b'{');
+        let before: u64 = at;
+        at = copy_members_except(buf, at, bad, bad.len, 0u64, "zz", false);
+        if at != before { return 8u64; }
+    }
+    return 0u64;
+}

@@ -1,0 +1,148 @@
+// Random numbers for the games, from `stdlib::random`'s PCG64: a generator made
+// from a 64-bit seed (the games take theirs from `term::random_seed`, which is
+// `os::getrandom`), a number below a bound with each value as likely, and a
+// fraction below 1. The generator is the stdlib's; what is here is the seeding,
+// the promises the games prove with, and the tests that keep both honest.
+module game_rng;
+
+import stdlib::random;
+
+// The sequence every game's generator runs on: the golden-ratio constant, so
+// that a seed means the same in every game and is nowhere near the stdlib's
+// own tests' sequences.
+const STREAM: u64 = 0x9E3779B97F4A7C15u64;
+
+// A generator from a seed.
+fn seeded(seed: u64) -> random::Pcg64 effect(pure) {
+    return random::pcg64_seed(0u64, seed, 0u64, STREAM);
+}
+
+// A number from 0 to `n - 1`, each as likely. Advances `rng`. The stdlib's
+// `integers_u64` promises `lo <= result < hi` when `hi > lo` (v1.5, #57), which
+// `requires(n > 0u64)` gives; its `hi <= lo` case returns `lo`, so without
+// that requires nothing below `n` could be promised.
+fn below(rng: inout random::Pcg64, n: u64) -> u64 effect(pure)
+    requires(n > 0u64)
+    ensures(result < n)
+{
+    return random::integers_u64(rng, 0u64, n);
+}
+
+// A fraction from 0 up to, but not including, 1, for the games that float.
+// Advances `rng`. `uniform01` promises `[0, 1)` (v1.5, #58 lets a contract say
+// so); the one guard is for the narrowing to `f32`, which rounds the double
+// just below 1 up to 1.0f32. It is the negated comparison on purpose: that is
+// the guard that proves the bound (a NaN fails a positive comparison).
+fn unit(rng: inout random::Pcg64) -> f32 effect(pure)
+    ensures(result >= 0.0f32 && result < 1.0f32)
+{
+    let u: f64 = random::uniform01(rng);
+    let f: f32 = u as f32;
+    if !(f < 1.0f32) {
+        return 0.5f32;
+    }
+    return f;
+}
+
+// True once in `n`, on average. Advances `rng`.
+fn one_in(rng: inout random::Pcg64, n: u64) -> bool effect(pure)
+    requires(n > 0u64)
+{
+    return below(rng, n) == 0u64;
+}
+
+// ========================================================================= //
+// Tests
+// ========================================================================= //
+
+// The reference values are from a PCG64 written in Python from O'Neill's
+// specification (pcg_oneseq_128_xsl_rr_64, the reference constructor with
+// `state = 0; step; state += seed; step`, and `inc = (seq << 1) | 1`), independently of the
+// stdlib's code. The generator's first words for three seeds.
+@test
+fn test_the_generator_matches_the_specification() -> u64 effect(pure) {
+    let mut a: random::Pcg64 = seeded(12345u64);
+    if random::pcg64_next_u64(a) != 0xC44CD6748FD47E60u64 { return 1u64; }
+    if random::pcg64_next_u64(a) != 0x4B4170B14C62EAF4u64 { return 2u64; }
+    if random::pcg64_next_u64(a) != 0x34D44F9E2B9E365Cu64 { return 3u64; }
+    if random::pcg64_next_u64(a) != 0x3C9BCA613D0D87A7u64 { return 4u64; }
+    let mut b: random::Pcg64 = seeded(1u64);
+    if random::pcg64_next_u64(b) != 0x8240EA5E498836E0u64 { return 5u64; }
+    if random::pcg64_next_u64(b) != 0xEB8740CAB9261976u64 { return 6u64; }
+    let mut c: random::Pcg64 = seeded(0xDEADBEEFu64);
+    if random::pcg64_next_u64(c) != 0xD73E56051EC2CEC6u64 { return 7u64; }
+    if random::pcg64_next_u64(c) != 0x155B344380F29670u64 { return 8u64; }
+    if random::pcg64_next_u64(c) != 0x367A752D3E8727D2u64 { return 9u64; }
+    // The same seed gives the same stream; another seed gives another.
+    let mut d: random::Pcg64 = seeded(12345u64);
+    if random::pcg64_next_u64(d) != 0xC44CD6748FD47E60u64 { return 10u64; }
+    return 0u64;
+}
+
+// The bound holds for every bound, the same seed repeats, a different seed
+// differs, and a small bound gives every value.
+@test
+fn test_below_stays_below_and_covers() -> u64 effect(pure) {
+    let mut rng: random::Pcg64 = seeded(777u64);
+    for n in 1u64..200u64 {
+        for _k in 0..20u64 {
+            if below(rng, n) >= n { return 1u64; }
+        }
+    }
+    // A bound of one is always 0.
+    for _k in 0..16u64 {
+        if below(rng, 1u64) != 0u64 { return 2u64; }
+    }
+    // Six values over 600 draws: each appears between 40 and 200 times.
+    arena mem(256u64) {
+        let mut counts: MutSlice<u64> = mem.alloc_slice::<u64>(6u64);
+        for v in 0..6u64 {
+            counts[v] = 0u64;
+        }
+        for _k in 0..600u64 {
+            let v: u64 = below(rng, 6u64);
+            if v >= 6u64 { return 3u64; }
+            counts[v] = counts[v] +% 1u64;
+        }
+        for v in 0..6u64 {
+            if counts[v] < 40u64 { return 4u64; }
+            if counts[v] > 200u64 { return 5u64; }
+        }
+    }
+    // The same seed again gives the same 600 draws; so this is one value past them.
+    let mut again: random::Pcg64 = seeded(777u64);
+    for n in 1u64..200u64 {
+        for _k in 0..20u64 {
+            let _v: u64 = below(again, n);
+        }
+    }
+    for _k in 0..16u64 {
+        let _v: u64 = below(again, 1u64);
+    }
+    for _k in 0..600u64 {
+        let _v: u64 = below(again, 6u64);
+    }
+    if below(again, 6u64) != below(rng, 6u64) { return 6u64; }
+    let mut other: random::Pcg64 = seeded(778u64);
+    let mut differs: bool = false;
+    for _k in 0..8u64 {
+        if below(other, 1000u64) != below(rng, 1000u64) {
+            differs = true;
+        }
+    }
+    if !differs { return 7u64; }
+    // One in four is true a quarter of the time, roughly.
+    let mut hits: u64 = 0u64;
+    for _k in 0..800u64 {
+        if one_in(rng, 4u64) {
+            hits = hits +% 1u64;
+        }
+    }
+    if hits < 140u64 || hits > 260u64 { return 8u64; }
+    // A fraction below 1, never below 0.
+    for _k in 0..200u64 {
+        let f: f32 = unit(rng);
+        if f < 0.0f32 || f >= 1.0f32 { return 9u64; }
+    }
+    return 0u64;
+}

@@ -1,0 +1,1800 @@
+// An HTTPS client for the games: TLS 1.3 as `stdlib::crypto_tls13` does it, with
+// HTTP/1.1 on top, for fetching one file from a server whose certificate is
+// known. The server's certificate is not checked against an authority but
+// against a hash given by the player, the SHA-256 of the leaf certificate's
+// DER: that is what a game that talks to one known server needs.
+//
+// The socket is non-blocking and every wait goes through epoll with a deadline,
+// so a server that stops answering costs the fetch its timeout and nothing
+// more. The work is split into phases that each end on what they have read —
+// the server's whole flight, a whole response — never on the socket going
+// quiet, which lets a single-threaded test play the server in between.
+//
+// The cipher suites, groups and signature algorithms are the stdlib's
+// ClientHello's, and the certificate is checked by its hash, so any server the
+// stdlib can handshake with will do. The hello is the stdlib's too, since its
+// ALPN offers http/1.1 alone (v1.0.1).
+//
+// For the checker, a range is an `at` and an `end`, never a length, so that the
+// relations are `<=` all the way; a loop runs on a plain comparison and the
+// guard goes right before the access; a sum is bound to a local before it is
+// used; and what a loop carried is clamped after the loop rather than trusted.
+module game_https;
+
+import stdlib::os;
+import stdlib::crypto_tls13;
+import stdlib::crypto_sha256;
+
+// Record types (RFC 8446 §5.1) and the handshake type of Finished.
+const REC_CCS: u8 = 20u8;
+const REC_ALERT: u8 = 21u8;
+const REC_HANDSHAKE: u8 = 22u8;
+const REC_APPDATA: u8 = 23u8;
+const HS_FINISHED: u8 = 20u8;
+
+// A record is a 5-byte header and up to 16640 bytes of payload; a record buffer
+// holds both, and a plaintext buffer the payload.
+const REC_HDR: u64 = 5u64;
+const REC_MAX: u64 = 16640u64;
+const REC_BYTES: u64 = REC_HDR +% REC_MAX;
+
+// The server's flight once decrypted: EncryptedExtensions, Certificate,
+// CertificateVerify and Finished. A leaf certificate of about 7 KiB fits.
+const HS_BYTES: u64 = 8192u64;
+
+// The request as text, before it is sealed, and the ClientHello record.
+const REQ_BYTES: u64 = 1024u64;
+const HELLO_BYTES: u64 = 512u64;
+
+// At most this many records before the handshake is over, and again before the
+// response is: a server that never stops sending is not waited for.
+const RECORDS_MAX: u64 = 4096u64;
+
+// How long one fetch may take, connect to the last byte.
+const FETCH_MS: u64 = 15000u64;
+
+// A host name is at most this long in the SNI extension.
+const HOST_MAX: u64 = 253u64;
+
+// Not a number, for Content-Length.
+const NONE: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// What went wrong. The TLS functions' own codes (-10..-35) and the socket's
+// (-errno) come back unchanged. An alert comes back as `ALERT_BASE - its
+// description`, a status other than 200 as `STATUS_BASE - status`.
+const E_TIMEOUT: i64 = -1001i64;
+const E_WRITE: i64 = -1002i64;
+const E_EOF: i64 = -1003i64;
+const E_RECORD: i64 = -1004i64;
+const E_HELLO: i64 = -1005i64;
+const E_UNEXPECTED: i64 = -1006i64;
+const E_HTTP: i64 = -1007i64;
+const E_CHUNKED: i64 = -1008i64;
+const E_TOO_LONG: i64 = -1009i64;
+const E_ARG: i64 = -1010i64;
+const ALERT_BASE: i64 = -2000i64;
+const STATUS_BASE: i64 = -3000i64;
+
+// The description of an alert code, as `client_handshake` and `client_response`
+// return it.
+fn alert_of(code: i64) -> u64 effect(pure) {
+    return (ALERT_BASE -% code) as u64;
+}
+
+// The status of a status code, as `client_response` returns it.
+fn status_of(code: i64) -> u64 effect(pure) {
+    return (STATUS_BASE -% code) as u64;
+}
+
+// ========================================================================= //
+// Addresses, pins, requests
+// ========================================================================= //
+
+fn hex_value(c: u8) -> u64 effect(pure) {
+    if c >= b'0' && c <= b'9' {
+        return (c - b'0') as u64;
+    }
+    if c >= b'a' && c <= b'f' {
+        return (c - b'a' + 10u8) as u64;
+    }
+    if c >= b'A' && c <= b'F' {
+        return (c - b'A' + 10u8) as u64;
+    }
+    return NONE;
+}
+
+// The SHA-256 pin in `text`: 64 hex digits, in either case. 32 bytes go to
+// `out`; 0 comes back when the text is not one.
+fn parse_pin(text: Slice<u8>, out: MutSlice<u8>) -> u64 effect(pure)
+    requires(out.len >= 32u64)
+    ensures(result <= 32u64)
+{
+    if text.len != 64u64 {
+        return 0u64;
+    }
+    for i in 0..32u64 {
+        let p: u64 = i * 2u64;
+        if p + 1u64 >= 64u64 {
+            return 0u64;
+        }
+        let hi: u64 = hex_value(text[p]);
+        let lo: u64 = hex_value(text[p + 1u64]);
+        if hi == NONE || lo == NONE {
+            return 0u64;
+        }
+        out[i] = ((hi << 4u64) | lo) as u8;
+    }
+    return 32u64;
+}
+
+// "a.b.c.d" as four bytes in `out`; 4, or 0 when the text is not an IPv4
+// address (an address has four parts of one to three digits, each under 256,
+// and nothing else around them).
+fn parse_ipv4(text: Slice<u8>, out: MutSlice<u8>) -> u64 effect(pure)
+    requires(out.len >= 4u64)
+    ensures(result <= 4u64)
+{
+    let mut at: u64 = 0u64;
+    let mut part: u64 = 0u64;
+    while part < 4u64 {
+        let mut n: u64 = 0u64;
+        let mut digits: u64 = 0u64;
+        while at < text.len && text[at] >= b'0' && text[at] <= b'9' {
+            if digits >= 3u64 {
+                return 0u64;
+            }
+            n = n *% 10u64 +% (text[at] -% b'0') as u64;
+            digits = digits +% 1u64;
+            at = at +% 1u64;
+        }
+        if digits == 0u64 || n > 255u64 {
+            return 0u64;
+        }
+        out[part] = n as u8;
+        part = part +% 1u64;
+        if part < 4u64 {
+            if at >= text.len || text[at] != b'.' {
+                return 0u64;
+            }
+            at = at +% 1u64;
+        }
+    }
+    if at != text.len {
+        return 0u64;
+    }
+    return 4u64;
+}
+
+// Whether `text` can go into the request line or a header as it is: visible
+// ASCII, with no space, so that nothing can be smuggled into another line.
+fn is_token(text: Slice<u8>) -> bool effect(pure) {
+    for i in 0..text.len {
+        let c: u8 = text[i];
+        if c <= 0x20u8 || c >= 0x7fu8 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A path for the request line: a token that starts with a slash.
+fn is_path(text: Slice<u8>) -> bool effect(pure) {
+    if text.len == 0u64 || text[0u64] != b'/' {
+        return false;
+    }
+    return is_token(text);
+}
+
+// Appends `text` at `at`, or says with 0 that it does not fit.
+fn put(out: MutSlice<u8>, at: u64, text: Slice<u8>) -> u64 effect(pure)
+    requires(at <= out.len)
+    ensures(result <= out.len)
+{
+    let mut i: u64 = 0u64;
+    let mut a: u64 = at;
+    while i < text.len {
+        if a >= out.len {
+            return 0u64;
+        }
+        out[a] = text[i];
+        a = a + 1u64;
+        i = i + 1u64;
+    }
+    return a;
+}
+
+// The request for `path` from `host`: HTTP/1.1, a plain text file, and no
+// keep-alive, so that the server closes once it has answered. Its length, or 0
+// when it does not fit.
+fn build_request(out: MutSlice<u8>, host: Slice<u8>, path: Slice<u8>) -> u64 effect(pure)
+    ensures(result <= out.len)
+{
+    let mut p: u64 = put(out, 0u64, "GET ");
+    if p == 0u64 {
+        return 0u64;
+    }
+    p = put(out, p, path);
+    if p == 0u64 {
+        return 0u64;
+    }
+    p = put(out, p, " HTTP/1.1\r\nHost: ");
+    if p == 0u64 {
+        return 0u64;
+    }
+    p = put(out, p, host);
+    if p == 0u64 {
+        return 0u64;
+    }
+    p = put(out, p, "\r\nUser-Agent: raisin-wordguess\r\nAccept: text/plain\r\nConnection: close\r\n\r\n");
+    return p;
+}
+
+// ========================================================================= //
+// Text in buffers
+// ========================================================================= //
+
+// The first byte at or after `at` and before `limit` that is not a space or a
+// tab; `limit` when there is none.
+fn skip_ws(buf: Slice<u8>, len: u64, at: u64, limit: u64) -> u64 effect(pure)
+    requires(buf.len >= len)
+    requires(at <= limit)
+    requires(limit <= len)
+    ensures(result >= at)
+    ensures(result <= limit)
+{
+    let mut i: u64 = at;
+    while i < limit {
+        if buf[i] != b' ' && buf[i] != b'\t' {
+            break;
+        }
+        i = i + 1u64;
+    }
+    return i;
+}
+
+// The byte before which everything from `at` on is a space or a tab, so that
+// `buf[at..result)` has no such byte at its end; `at` when there is none.
+fn rskip_ws(buf: Slice<u8>, len: u64, at: u64, limit: u64) -> u64 effect(pure)
+    requires(buf.len >= len)
+    requires(at <= limit)
+    requires(limit <= len)
+    ensures(result >= at)
+    ensures(result <= limit)
+{
+    let mut b: u64 = limit;
+    while b > at {
+        let c: u8 = buf[b - 1u64];
+        if c != b' ' && c != b'\t' {
+            break;
+        }
+        b = b - 1u64;
+    }
+    // A loop-carried position is not known to lie between the two.
+    if b < at {
+        return at;
+    }
+    return b;
+}
+
+// Whether `buf[at..end)` is `text`, byte for byte.
+fn same_bytes(buf: Slice<u8>, len: u64, at: u64, end: u64, text: Slice<u8>) -> bool effect(pure)
+    requires(buf.len >= len)
+    requires(at <= end)
+    requires(end <= len)
+{
+    if end - at != text.len {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i < text.len {
+        let p: u64 = at + i;
+        if p >= end {
+            return false;
+        }
+        if buf[p] != text[i] {
+            return false;
+        }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+// Whether `buf[at..end)` is `text`, letter by letter, in either case (the
+// letters of `text` are lower case).
+fn name_is(buf: Slice<u8>, len: u64, at: u64, end: u64, text: Slice<u8>) -> bool effect(pure)
+    requires(buf.len >= len)
+    requires(at <= end)
+    requires(end <= len)
+{
+    if end - at != text.len {
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i < text.len {
+        let p: u64 = at + i;
+        if p >= end {
+            return false;
+        }
+        let mut c: u8 = buf[p];
+        if c >= b'A' && c <= b'Z' {
+            c = c + 32u8;
+        }
+        if c != text[i] {
+            return false;
+        }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+// Whether `text` is somewhere in `buf[from..to)`, in either case.
+fn contains(buf: Slice<u8>, len: u64, from: u64, to: u64, text: Slice<u8>) -> bool effect(pure)
+    requires(buf.len >= len)
+    requires(from <= to)
+    requires(to <= len)
+{
+    if text.len == 0u64 {
+        return true;
+    }
+    if to - from < text.len {
+        return false;
+    }
+    let stop: u64 = to - text.len;
+    let mut p: u64 = from;
+    while p <= stop {
+        let e: u64 = p + text.len;
+        if e > to {
+            break;
+        }
+        if name_is(buf, len, p, e, text) {
+            return true;
+        }
+        p = p + 1u64;
+    }
+    return false;
+}
+
+// Where the line ending at or after `at` and before `limit` begins; `limit`
+// when there is none. A line ending is never at `limit`, so `limit` means none.
+fn find_crlf(buf: Slice<u8>, len: u64, at: u64, limit: u64) -> u64 effect(pure)
+    requires(buf.len >= len)
+    requires(at <= limit)
+    requires(limit <= len)
+    ensures(result >= at)
+    ensures(result <= limit)
+{
+    let mut i: u64 = at;
+    let mut found: u64 = limit;
+    while i < limit {
+        if i + 2u64 > limit {
+            break;
+        }
+        if buf[i] == b'\r' && buf[i + 1u64] == b'\n' {
+            found = i;
+            break;
+        }
+        i = i + 1u64;
+    }
+    // A loop-carried position is not known to lie between the two.
+    if found < at || found > limit {
+        return limit;
+    }
+    return found;
+}
+
+// Where the blank line under the headers begins: the second CRLF of a
+// "\r\n\r\n" at or after `at`; `len` when the response has not come that far.
+fn find_blank(buf: Slice<u8>, len: u64, at: u64) -> u64 effect(pure)
+    requires(buf.len >= len)
+    requires(at <= len)
+    ensures(result >= at)
+    ensures(result <= len)
+{
+    let mut i: u64 = at;
+    let mut found: u64 = len;
+    while i < len {
+        if i + 4u64 > len {
+            break;
+        }
+        if buf[i] == b'\r' && buf[i + 1u64] == b'\n'
+            && buf[i + 2u64] == b'\r' && buf[i + 3u64] == b'\n' {
+            found = i + 2u64;
+            break;
+        }
+        i = i + 1u64;
+    }
+    if found < at || found > len {
+        return len;
+    }
+    return found;
+}
+
+// ========================================================================= //
+// The response head
+// ========================================================================= //
+
+// What the head of a response says about the body that follows it.
+struct Head {
+    // The status code; `HEAD_MORE` until the blank line under the headers has
+    // arrived; `HEAD_BAD` when this is not an HTTP/1 response.
+    status: u64,
+    // Where the body starts; `len` while the head is still incomplete.
+    body: u64,
+    // Content-Length, or `NONE` when there is none, in which case the body
+    // ends where the server closes.
+    length: u64,
+    // Whether the body is chunked, which is not read.
+    chunked: bool,
+}
+
+const HEAD_MORE: u64 = 0u64;
+const HEAD_BAD: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+// The status line and the headers of the response in `buf[0..len]`.
+fn head_of(buf: Slice<u8>, len: u64) -> Head effect(pure)
+    requires(buf.len >= len)
+{
+    let mut h: Head = Head { status: HEAD_MORE, body: len, length: NONE, chunked: false };
+    // "HTTP/1.x SSS": the blank line cannot have come before the status line has.
+    if len < 12u64 {
+        return h;
+    }
+    let minor: u8 = buf[7u64];
+    if !name_is(buf, len, 0u64, 7u64, "http/1.") || (minor != b'0' && minor != b'1') || buf[8u64] != b' ' {
+        h.status = HEAD_BAD;
+        return h;
+    }
+    let mut status: u64 = 0u64;
+    let mut i: u64 = 9u64;
+    while i < 12u64 {
+        let c: u8 = buf[i];
+        if c < b'0' || c > b'9' {
+            h.status = HEAD_BAD;
+            return h;
+        }
+        status = status *% 10u64 +% (c -% b'0') as u64;
+        i = i + 1u64;
+    }
+    // The end of the status line, then the blank line under the headers.
+    let cr: u64 = find_crlf(buf, len, 0u64, len);
+    if cr + 2u64 > len {
+        return h;
+    }
+    let end: u64 = cr + 2u64;
+    let blank: u64 = find_blank(buf, len, cr);
+    if blank + 2u64 > len {
+        return h;
+    }
+    h.body = blank + 2u64;
+    // The headers, line by line: a name up to a colon, then the value.
+    let mut line: u64 = end;
+    while line < blank {
+        let c2: u64 = find_crlf(buf, len, line, blank);
+        if c2 + 2u64 > blank {
+            break;
+        }
+        let mut colon: u64 = NONE;
+        let mut k: u64 = line;
+        while k < c2 {
+            if buf[k] == b':' {
+                colon = k;
+                break;
+            }
+            k = k + 1u64;
+        }
+        if colon == NONE || colon < line || colon >= c2 {
+            h.status = HEAD_BAD;
+            return h;
+        }
+        let vfrom: u64 = skip_ws(buf, len, colon + 1u64, c2);
+        let vto: u64 = rskip_ws(buf, len, vfrom, c2);
+        if name_is(buf, len, line, colon, "content-length") {
+            // Digits and nothing else; a number of more than 18 digits is larger
+            // than any buffer, and not a length to want.
+            let mut v: u64 = 0u64;
+            let mut digits: u64 = 0u64;
+            let mut d: u64 = vfrom;
+            while d < vto && buf[d] >= b'0' && buf[d] <= b'9' {
+                if digits >= 18u64 {
+                    h.status = HEAD_BAD;
+                    return h;
+                }
+                v = v *% 10u64 +% (buf[d] -% b'0') as u64;
+                digits = digits +% 1u64;
+                d = d + 1u64;
+            }
+            if digits == 0u64 || d != vto {
+                h.status = HEAD_BAD;
+                return h;
+            }
+            h.length = v;
+        } else if name_is(buf, len, line, colon, "transfer-encoding") {
+            if contains(buf, len, vfrom, vto, "chunked") {
+                h.chunked = true;
+            }
+        }
+        line = c2 + 2u64;
+    }
+    h.status = status;
+    return h;
+}
+
+// ========================================================================= //
+// The server's flight
+// ========================================================================= //
+
+// The handshake messages in `buf[0..len]`, as far as they go: 1 when a Finished
+// ends exactly at `len`, which is the server's flight complete; 0 when more
+// records are needed; -1 when what is there cannot be a flight (a Finished
+// with something after it, or a message no buffer will hold).
+fn flight_state(buf: Slice<u8>, len: u64) -> i64 effect(pure)
+    requires(buf.len >= len)
+{
+    let mut p: u64 = 0u64;
+    while p < len {
+        // A message header is four bytes; less than that is more to come.
+        if p + 4u64 > len {
+            break;
+        }
+        let mlen: u64 = ((buf[p + 1u64] as u64) << 16u64) | ((buf[p + 2u64] as u64) << 8u64) | (buf[p + 3u64] as u64);
+        if mlen > 0x100000u64 {
+            return -1i64;
+        }
+        let total: u64 = 4u64 + mlen;
+        if total > len - p {
+            return 0i64;
+        }
+        if buf[p] == HS_FINISHED {
+            if total == len - p {
+                return 1i64;
+            }
+            return -1i64;
+        }
+        p = p + total;
+    }
+    return 0i64;
+}
+
+// The ClientHello record in `out`, as `crypto_tls13::tls13_client_build_hello`
+// makes it, whose ALPN offers http/1.1 alone. `rand96` as there: [0..32) the
+// random, [32..64) the session id, [64..96) the X25519 private key. The record's
+// length; the stdlib's hello is about 200 bytes, and 0 if it did not fit.
+fn client_build_hello(st: MutSlice<u8>, sni: Slice<u8>, rand96: Slice<u8>, out: MutSlice<u8>) -> u64 effect(pure)
+    requires(st.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(rand96.len >= 96u64)
+    requires(out.len >= HELLO_BYTES)
+    requires(sni.len <= HOST_MAX)
+    ensures(result <= out.len)
+{
+    let n: u64 = crypto_tls13::tls13_client_build_hello(st, sni, rand96, out, 0u64);
+    if n > out.len {
+        return 0u64;
+    }
+    return n;
+}
+
+// ========================================================================= //
+// The socket
+// ========================================================================= //
+
+// Wait until `fd` is ready for `events`, or the deadline passes: 1 ready,
+// 0 too late, negative when epoll failed.
+fn wait_ready(epfd: i64, fd: i64, events: u32, deadline: u64, ev: MutSlice<u32>, dat: MutSlice<u64>) -> i64 effect(io)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+{
+    let ctl: i64 = os::epoll_ctl(epfd, os::EPOLL_CTL_MOD, fd, events, 0u64);
+    if ctl != 0i64 {
+        return ctl;
+    }
+    let now: u64 = os::monotonic_ms();
+    if now >= deadline {
+        return 0i64;
+    }
+    let n: i64 = os::epoll_wait(epfd, ev, dat, 1u64, (deadline -% now) as i64);
+    if n < 0i64 {
+        return n;
+    }
+    if n == 0i64 {
+        return 0i64;
+    }
+    return 1i64;
+}
+
+// Write `buf[from..to]`: all of it, or an error.
+fn send_all(fd: i64, epfd: i64, buf: Slice<u8>, from: u64, to: u64, deadline: u64, ev: MutSlice<u32>, dat: MutSlice<u64>) -> i64 effect(io)
+    requires(from <= to)
+    requires(to <= buf.len)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+{
+    let mut at: u64 = from;
+    let end: u64 = to;
+    while at < end {
+        let n: i64 = os::tcp_write(fd, buf, at, end - at);
+        if n > 0i64 {
+            if (n as u64) > end - at {
+                return E_WRITE;
+            }
+            at = at + (n as u64);
+            continue;
+        }
+        if n == 0i64 {
+            return E_WRITE;
+        }
+        if n != os::ERR_EAGAIN {
+            return n;
+        }
+        let r: i64 = wait_ready(epfd, fd, os::EPOLLOUT, deadline, ev, dat);
+        if r < 0i64 {
+            return r;
+        }
+        if r == 0i64 {
+            return E_TIMEOUT;
+        }
+    }
+    return 0i64;
+}
+
+// Read `buf[from..to]`: all of it; 0 when the server closed before the first
+// byte; an error otherwise.
+fn recv_exact(fd: i64, epfd: i64, buf: MutSlice<u8>, from: u64, to: u64, deadline: u64, ev: MutSlice<u32>, dat: MutSlice<u64>) -> i64 effect(io)
+    requires(from <= to)
+    requires(to <= buf.len)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+{
+    let mut at: u64 = from;
+    let end: u64 = to;
+    while at < end {
+        let n: i64 = os::tcp_read(fd, buf, at, end - at);
+        if n > 0i64 {
+            if (n as u64) > end - at {
+                return E_UNEXPECTED;
+            }
+            at = at + (n as u64);
+            continue;
+        }
+        if n == 0i64 {
+            if at == from {
+                return 0i64;
+            }
+            return E_EOF;
+        }
+        if n != os::ERR_EAGAIN {
+            return n;
+        }
+        let r: i64 = wait_ready(epfd, fd, os::EPOLLIN, deadline, ev, dat);
+        if r < 0i64 {
+            return r;
+        }
+        if r == 0i64 {
+            return E_TIMEOUT;
+        }
+    }
+    return (to - from) as i64;
+}
+
+// Read one record into `rec`: its header and then its payload. The payload's
+// length; 0 when the server closed before the header, which is a clean end;
+// an error otherwise.
+fn recv_record(fd: i64, epfd: i64, rec: MutSlice<u8>, deadline: u64, ev: MutSlice<u32>, dat: MutSlice<u64>) -> i64 effect(io)
+    requires(rec.len >= REC_BYTES)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+{
+    let h: i64 = recv_exact(fd, epfd, rec, 0u64, REC_HDR, deadline, ev, dat);
+    if h < 0i64 {
+        return h;
+    }
+    if h == 0i64 {
+        return 0i64;
+    }
+    let plen: u64 = mem::load_u16_be(rec, 3u64) as u64;
+    if plen == 0u64 || plen > REC_MAX || rec[1u64] != 3u8 {
+        return E_RECORD;
+    }
+    let pend: u64 = REC_HDR + plen;
+    if pend > rec.len {
+        return E_RECORD;
+    }
+    let r: i64 = recv_exact(fd, epfd, rec, REC_HDR, pend, deadline, ev, dat);
+    if r < 0i64 {
+        return r;
+    }
+    if r == 0i64 {
+        return E_EOF;
+    }
+    return plen as i64;
+}
+
+// The two descriptors a fetch opens, closed whatever else happened.
+fn close_both(fd: i64, epfd: i64) -> void effect(io) {
+    let _c1: i64 = os::fd_close(fd);
+    let _c2: i64 = os::fd_close(epfd);
+}
+
+// ========================================================================= //
+// The phases
+// ========================================================================= //
+
+// The server's answer to the hello, up to its Finished: the ServerHello, any
+// number of the middlebox's ChangeCipherSpec records, and the encrypted flight
+// in as many records as the server cares for. The flight is checked against the
+// pin and the Finished against the transcript, and the receive side moves to
+// the application keys. 0, or an error.
+fn client_handshake(st: MutSlice<u8>, fd: i64, epfd: i64, pin: Slice<u8>, rec: MutSlice<u8>, pt: MutSlice<u8>, hs: MutSlice<u8>,
+    deadline: u64, ev: MutSlice<u32>, dat: MutSlice<u64>, rtype: MutSlice<u8>) -> i64 effect(io)
+    requires(st.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(pin.len >= 32u64)
+    requires(rec.len >= REC_BYTES)
+    requires(pt.len >= REC_MAX)
+    requires(hs.len >= HS_BYTES)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+    requires(rtype.len >= 1u64)
+{
+    let mut hs_len: u64 = 0u64;
+    let mut hello: bool = false;
+    let mut flight: bool = false;
+    let mut count: u64 = 0u64;
+    while count < RECORDS_MAX {
+        count = count +% 1u64;
+        let plen: i64 = recv_record(fd, epfd, rec, deadline, ev, dat);
+        if plen < 0i64 {
+            return plen;
+        }
+        if plen == 0i64 {
+            return E_HELLO;
+        }
+        let t: u8 = rec[0u64];
+        // The dummy ChangeCipherSpec, allowed until the flight begins.
+        if t == REC_CCS && !flight {
+            continue;
+        }
+        if t == REC_ALERT {
+            if plen < 2i64 {
+                return E_RECORD;
+            }
+            return ALERT_BASE -% (rec[6u64] as i64);
+        }
+        if t == REC_HANDSHAKE && !hello {
+            // The first handshake message is the ServerHello, and it is alone
+            // in its record: what follows it is encrypted.
+            if plen < 4i64 || rec[REC_HDR] != crypto_tls13::TLS_HS_SERVER_HELLO {
+                return E_HELLO;
+            }
+            let mlen: u64 = 4u64 +% (((rec[6u64] as u64) << 16u64) | ((rec[7u64] as u64) << 8u64) | (rec[8u64] as u64));
+            if mlen > (plen as u64) {
+                return E_HELLO;
+            }
+            let r: i64 = crypto_tls13::tls13_client_process_server_hello(st, rec, REC_HDR, mlen);
+            if r != 0i64 {
+                return r;
+            }
+            hello = true;
+            continue;
+        }
+        if t == REC_APPDATA && hello {
+            let d: i64 = crypto_tls13::tls13_open_record(st, rec, 0u64, plen as u64, pt, 0u64, rtype);
+            if d < 0i64 {
+                return d;
+            }
+            let inner: u8 = rtype[0u64];
+            flight = true;
+            if inner == REC_ALERT {
+                // An encrypted alert: its description, when the record carried one.
+                if d >= 2i64 {
+                    return ALERT_BASE -% (pt[1u64] as i64);
+                }
+                return E_HELLO;
+            }
+            if inner != REC_HANDSHAKE {
+                return E_UNEXPECTED;
+            }
+            if hs_len > hs.len {
+                return E_TOO_LONG;
+            }
+            if (d as u64) > hs.len - hs_len {
+                return E_TOO_LONG;
+            }
+            let total: u64 = hs_len + (d as u64);
+            if total > hs.len {
+                return E_TOO_LONG;
+            }
+            mem::copy(hs, hs_len, pt, 0u64, d as u64);
+            hs_len = total;
+            let w: i64 = flight_state(hs, hs_len);
+            if w < 0i64 {
+                return E_HELLO;
+            }
+            if w == 1i64 {
+                return crypto_tls13::tls13_client_process_encrypted_flight(st, hs, hs_len, true, pin);
+            }
+            continue;
+        }
+        return E_UNEXPECTED;
+    }
+    return E_TOO_LONG;
+}
+
+// The client's Finished, then the request under the application keys. 0, or an
+// error. The request is written into `req` first, as text.
+fn client_request(st: MutSlice<u8>, fd: i64, epfd: i64, host: Slice<u8>, path: Slice<u8>, req: MutSlice<u8>, rec: MutSlice<u8>,
+    deadline: u64, ev: MutSlice<u32>, dat: MutSlice<u64>) -> i64 effect(io)
+    requires(st.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(rec.len >= REC_BYTES)
+    requires(req.len >= REQ_BYTES)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+{
+    // ChangeCipherSpec and the encrypted Finished: 64 bytes.
+    let n: i64 = crypto_tls13::tls13_client_build_finished(st, rec, 0u64);
+    if n < 0i64 {
+        return n;
+    }
+    let nn: u64 = n as u64;
+    if nn > rec.len {
+        return E_UNEXPECTED;
+    }
+    let s: i64 = send_all(fd, epfd, rec, 0u64, nn, deadline, ev, dat);
+    if s != 0i64 {
+        return s;
+    }
+    let qlen: u64 = build_request(req, host, path);
+    if qlen == 0u64 {
+        return E_TOO_LONG;
+    }
+    let m: i64 = crypto_tls13::tls13_seal_record(st, REC_APPDATA, req, 0u64, qlen, rec, 0u64);
+    if m < 0i64 {
+        return m;
+    }
+    let mm: u64 = m as u64;
+    if mm > rec.len {
+        return E_UNEXPECTED;
+    }
+    return send_all(fd, epfd, rec, 0u64, mm, deadline, ev, dat);
+}
+
+// The response's body, assembled in `body` from the server's records and moved
+// to the front of it: the head is read for where the body ends, at
+// Content-Length or, without one, where the server closes (a close_notify alert
+// or the end of the stream). Tickets and other post-handshake messages are
+// skipped. The body's length, or an error; a status other than 200 is
+// `STATUS_BASE - status`, once the head has been read.
+fn client_response(st: MutSlice<u8>, fd: i64, epfd: i64, body: MutSlice<u8>, rec: MutSlice<u8>, pt: MutSlice<u8>,
+    deadline: u64, ev: MutSlice<u32>, dat: MutSlice<u64>, rtype: MutSlice<u8>) -> i64 effect(io)
+    requires(st.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(rec.len >= REC_BYTES)
+    requires(pt.len >= REC_MAX)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+    requires(rtype.len >= 1u64)
+{
+    let mut len: u64 = 0u64;
+    let mut closed: bool = false;
+    let mut count: u64 = 0u64;
+    // Where the body starts and ends, once they are known.
+    let mut from: u64 = 0u64;
+    let mut blen: u64 = 0u64;
+    let mut done: bool = false;
+    while !done {
+        // Whole yet? The head says where the body ends; a close ends it too.
+        let h: Head = head_of(body, len);
+        if h.status == HEAD_BAD {
+            return E_HTTP;
+        }
+        if h.status != HEAD_MORE {
+            if h.status != 200u64 {
+                return STATUS_BASE -% (h.status as i64);
+            }
+            if h.body > len {
+                return E_HTTP;
+            }
+            if h.chunked {
+                return E_CHUNKED;
+            }
+            if h.length != NONE && len - h.body >= h.length {
+                from = h.body;
+                blen = h.length;
+                done = true;
+            }
+        }
+        if !done && closed {
+            if h.status == HEAD_MORE || h.body > len {
+                return E_HTTP;
+            }
+            from = h.body;
+            blen = len - h.body;
+            done = true;
+        }
+        if !done {
+            if count >= RECORDS_MAX {
+                return E_TOO_LONG;
+            }
+            count = count +% 1u64;
+            let plen: i64 = recv_record(fd, epfd, rec, deadline, ev, dat);
+            if plen < 0i64 {
+                if plen == E_EOF {
+                    return E_HTTP;
+                }
+                return plen;
+            }
+            if plen == 0i64 {
+                closed = true;
+                continue;
+            }
+            if rec[0u64] != REC_APPDATA {
+                if rec[0u64] == REC_ALERT {
+                    if plen < 2i64 {
+                        return E_RECORD;
+                    }
+                    return ALERT_BASE -% (rec[6u64] as i64);
+                }
+                return E_UNEXPECTED;
+            }
+            let d: i64 = crypto_tls13::tls13_open_record(st, rec, 0u64, plen as u64, pt, 0u64, rtype);
+            if d < 0i64 {
+                return d;
+            }
+            let inner: u8 = rtype[0u64];
+            if inner == REC_ALERT {
+                if d >= 2i64 && pt[0u64] == 1u8 && pt[1u64] == 0u8 {
+                    // close_notify: the server is done.
+                    closed = true;
+                    continue;
+                }
+                if d >= 2i64 {
+                    return ALERT_BASE -% (pt[1u64] as i64);
+                }
+                return E_UNEXPECTED;
+            }
+            if inner == REC_HANDSHAKE {
+                continue;
+            }
+            if inner != REC_APPDATA {
+                return E_UNEXPECTED;
+            }
+            if len > body.len {
+                return E_TOO_LONG;
+            }
+            if (d as u64) > body.len - len {
+                return E_TOO_LONG;
+            }
+            let total: u64 = len + (d as u64);
+            if total > body.len {
+                return E_TOO_LONG;
+            }
+            mem::copy(body, len, pt, 0u64, d as u64);
+            len = total;
+        }
+    }
+    // The body to the front; it only moves down, so a forward copy is safe.
+    if from > len || blen > len - from || blen > body.len {
+        return E_UNEXPECTED;
+    }
+    let mut i: u64 = 0u64;
+    let mut q: u64 = from;
+    while i < blen {
+        if q >= len || i >= body.len {
+            break;
+        }
+        body[i] = body[q];
+        i = i + 1u64;
+        q = q + 1u64;
+    }
+    return blen as i64;
+}
+
+// Connect to `ip:port`, shake hands, ask for `https://host/path`, and check the
+// server's certificate against `pin` (32 bytes, the SHA-256 of the leaf
+// certificate's DER). The file is put at the front of `body`; its length, or an
+// error. `started` is when the fetch began, on the monotonic clock; `FETCH_MS`
+// later it is given up.
+fn fetch(ip: Slice<u8>, port: u32, host: Slice<u8>, path: Slice<u8>, pin: Slice<u8>, body: MutSlice<u8>, started: u64) -> i64 effect(io)
+    requires(ip.len >= 4u64)
+    requires(pin.len >= 32u64)
+    requires(host.len >= 1u64)
+    requires(host.len <= HOST_MAX)
+{
+    if !is_token(host) || !is_path(path) {
+        return E_ARG;
+    }
+    arena a(49152u64) {
+        let mut st: MutSlice<u8> = a.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let mut rand96: MutSlice<u8> = a.alloc_slice::<u8>(96u64);
+        let mut rec: MutSlice<u8> = a.alloc_slice::<u8>(REC_BYTES);
+        let mut pt: MutSlice<u8> = a.alloc_slice::<u8>(REC_MAX);
+        let mut hs: MutSlice<u8> = a.alloc_slice::<u8>(HS_BYTES);
+        let mut req: MutSlice<u8> = a.alloc_slice::<u8>(REQ_BYTES);
+        let mut ev: MutSlice<u32> = a.alloc_slice::<u32>(1u64);
+        let mut dat: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        let mut rtype: MutSlice<u8> = a.alloc_slice::<u8>(4u64);
+        let deadline: u64 = started +% FETCH_MS;
+
+        let fd: i64 = os::tcp_connect(ip, port, "", 0u32, 0u32);
+        if fd < 0i64 {
+            return fd;
+        }
+        let epfd: i64 = os::epoll_create();
+        if epfd < 0i64 {
+            let _c: i64 = os::fd_close(fd);
+            return epfd;
+        }
+        let ctl: i64 = os::epoll_ctl(epfd, os::EPOLL_CTL_ADD, fd, os::EPOLLIN, 0u64);
+        if ctl != 0i64 {
+            close_both(fd, epfd);
+            return ctl;
+        }
+        // The connect is under way; writable means it succeeded or failed.
+        let w: i64 = wait_ready(epfd, fd, os::EPOLLOUT, deadline, ev, dat);
+        if w <= 0i64 {
+            close_both(fd, epfd);
+            if w < 0i64 {
+                return w;
+            }
+            return E_TIMEOUT;
+        }
+        let err: i64 = os::tcp_get_error(fd);
+        if err != 0i64 {
+            close_both(fd, epfd);
+            if err > 0i64 {
+                return 0i64 -% err;
+            }
+            return err;
+        }
+        let g: i64 = os::getrandom(rand96, 96u64);
+        if g != 96i64 {
+            close_both(fd, epfd);
+            return E_UNEXPECTED;
+        }
+        let n: u64 = client_build_hello(st, host, rand96, rec);
+        if n == 0u64 {
+            close_both(fd, epfd);
+            return E_TOO_LONG;
+        }
+        let s: i64 = send_all(fd, epfd, rec, 0u64, n, deadline, ev, dat);
+        if s != 0i64 {
+            close_both(fd, epfd);
+            return s;
+        }
+        let h: i64 = client_handshake(st, fd, epfd, pin, rec, pt, hs, deadline, ev, dat, rtype);
+        if h != 0i64 {
+            close_both(fd, epfd);
+            return h;
+        }
+        let q: i64 = client_request(st, fd, epfd, host, path, req, rec, deadline, ev, dat);
+        if q != 0i64 {
+            close_both(fd, epfd);
+            return q;
+        }
+        let b: i64 = client_response(st, fd, epfd, body, rec, pt, deadline, ev, dat, rtype);
+        close_both(fd, epfd);
+        return b;
+    }
+}
+
+// ========================================================================= //
+// Tests
+// ========================================================================= //
+
+@test
+fn test_addresses_and_pins() -> u64 effect(pure) {
+    arena mem(128u64) {
+        let out: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        if parse_ipv4("127.0.0.1", out) != 4u64 { return 1u64; }
+        if out[0u64] != 127u8 || out[1u64] != 0u8 || out[3u64] != 1u8 { return 2u64; }
+        if parse_ipv4("192.168.1.254", out) != 4u64 || out[0u64] != 192u8 || out[3u64] != 254u8 { return 3u64; }
+        // Not addresses: a part too large, too many digits, a missing part,
+        // something around it, an empty part, and not IPv4 at all.
+        if parse_ipv4("1.2.3.256", out) != 0u64 { return 4u64; }
+        if parse_ipv4("1.2.3.1234", out) != 0u64 { return 5u64; }
+        if parse_ipv4("1.2.3", out) != 0u64 { return 6u64; }
+        if parse_ipv4("1.2.3.4.", out) != 0u64 { return 7u64; }
+        if parse_ipv4("1.2..4", out) != 0u64 { return 8u64; }
+        if parse_ipv4("::1", out) != 0u64 { return 9u64; }
+        if parse_ipv4("", out) != 0u64 { return 10u64; }
+
+        if parse_pin("0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef", out) != 32u64 { return 11u64; }
+        if out[0u64] != 0x01u8 || out[1u64] != 0x23u8 || out[13u64] != 0xABu8 { return 12u64; }
+        if out[31u64] != 0xEFu8 { return 13u64; }
+        // Not pins: a short one, a long one, and one with something else in it.
+        if parse_pin("0123456789abcdef", out) != 0u64 { return 14u64; }
+        if parse_pin("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef00", out) != 0u64 { return 15u64; }
+        if parse_pin("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg", out) != 0u64 { return 16u64; }
+
+        if !is_token("words.example") || !is_token("a-b.c") { return 17u64; }
+        if is_token("a b") || is_token("a\r\nb") { return 18u64; }
+        if !is_path("/list.txt") || is_path("list.txt") || is_path("/a b") || is_path("/") && false { return 20u64; }
+        if !is_path("/") { return 21u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_the_request() -> u64 effect(pure) {
+    arena mem(2048u64) {
+        let req: MutSlice<u8> = mem.alloc_slice::<u8>(REQ_BYTES);
+        let n: u64 = build_request(req, "words.example", "/lists/five.txt");
+        let want: Slice<u8> = "GET /lists/five.txt HTTP/1.1\r\nHost: words.example\r\nUser-Agent: raisin-wordguess\r\nAccept: text/plain\r\nConnection: close\r\n\r\n";
+        if n != want.len { return 1u64; }
+        if !same_bytes(req, REQ_BYTES, 0u64, n, want) { return 2u64; }
+        // A path that does not fit makes no request.
+        let mut long: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        for i in 0..64u64 {
+            long[i] = b'x';
+        }
+        if build_request(req, "words.example", long) != 171u64 { return 3u64; }
+        let small: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        if build_request(small, "words.example", "/list.txt") != 0u64 { return 4u64; }
+        let tight: MutSlice<u8> = mem.alloc_slice::<u8>(n);
+        if build_request(tight, "words.example", "/lists/five.txt") != n { return 5u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_the_head_of_a_response() -> u64 effect(pure) {
+    arena mem(2048u64) {
+        let buf: MutSlice<u8> = mem.alloc_slice::<u8>(1024u64);
+        let text: Slice<u8> = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 30\r\n\r\nABOUT\nABOVE\n";
+        for i in 0..text.len {
+            buf[i] = text[i];
+        }
+        // The whole response: 200, the body after the blank line, 30 bytes of it.
+        let h: Head = head_of(buf, text.len);
+        if h.status != 200u64 || h.body != 65u64 || h.length != 30u64 || h.chunked { return 1u64; }
+        // The head alone, cut inside the blank line: more to come.
+        let cut: Head = head_of(buf, 56u64);
+        if cut.status != HEAD_MORE || cut.body != 56u64 { return 2u64; }
+        let half: Head = head_of(buf, 20u64);
+        if half.status != HEAD_MORE { return 3u64; }
+        // HTTP/1.0, a status that is not 200, and names in either case with
+        // spaces around the value.
+        let t2: Slice<u8> = "HTTP/1.0 404 Not Found\r\ncontent-length:   0  \r\n\r\n";
+        for i in 0..t2.len {
+            buf[i] = t2[i];
+        }
+        let h2: Head = head_of(buf, t2.len);
+        if h2.status != 404u64 || h2.length != 0u64 || h2.body != t2.len { return 4u64; }
+        // Chunked, and no Content-Length at all.
+        let t3: Slice<u8> = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n";
+        for i in 0..t3.len {
+            buf[i] = t3[i];
+        }
+        let h3: Head = head_of(buf, t3.len);
+        if h3.status != 200u64 || !h3.chunked || h3.length != NONE { return 5u64; }
+        let t4: Slice<u8> = "HTTP/1.1 200 OK\r\nServer: x\r\n\r\nbody";
+        for i in 0..t4.len {
+            buf[i] = t4[i];
+        }
+        let h4: Head = head_of(buf, t4.len);
+        if h4.status != 200u64 || h4.chunked || h4.length != NONE || h4.body != t4.len - 4u64 { return 6u64; }
+        // With no headers at all.
+        let t0: Slice<u8> = "HTTP/1.1 204 No Content\r\n\r\n";
+        for i in 0..t0.len {
+            buf[i] = t0[i];
+        }
+        let h0: Head = head_of(buf, t0.len);
+        if h0.status != 204u64 || h0.body != t0.len || h0.length != NONE { return 14u64; }
+        // Not a response: another protocol, a status without digits, a header
+        // without a colon, a length that is not a number.
+        let bad: Slice<u8> = "HTTP/2 200\r\n\r\n";
+        for i in 0..bad.len {
+            buf[i] = bad[i];
+        }
+        let b1: Head = head_of(buf, bad.len);
+        if b1.status != HEAD_BAD { return 7u64; }
+        let bad2: Slice<u8> = "HTTP/1.1 OK\r\n\r\n";
+        for i in 0..bad2.len {
+            buf[i] = bad2[i];
+        }
+        let b2: Head = head_of(buf, bad2.len);
+        if b2.status != HEAD_BAD { return 8u64; }
+        let bad3: Slice<u8> = "HTTP/1.1 200 OK\r\nnothing\r\n\r\n";
+        for i in 0..bad3.len {
+            buf[i] = bad3[i];
+        }
+        let b3: Head = head_of(buf, bad3.len);
+        if b3.status != HEAD_BAD { return 9u64; }
+        let bad4: Slice<u8> = "HTTP/1.1 200 OK\r\nContent-Length: many\r\n\r\n";
+        for i in 0..bad4.len {
+            buf[i] = bad4[i];
+        }
+        let b4: Head = head_of(buf, bad4.len);
+        if b4.status != HEAD_BAD { return 10u64; }
+        // Too short to tell, and the status line not yet ended.
+        let b5: Head = head_of(buf, 4u64);
+        if b5.status != HEAD_MORE { return 11u64; }
+        let t5: Slice<u8> = "HTTP/1.1 200 OK\r\n";
+        for i in 0..t5.len {
+            buf[i] = t5[i];
+        }
+        let b6: Head = head_of(buf, t5.len);
+        if b6.status != HEAD_MORE { return 12u64; }
+        if alert_of(ALERT_BASE -% 40i64) != 40u64 || status_of(STATUS_BASE -% 404i64) != 404u64 { return 13u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_the_flight_walker() -> u64 effect(pure) {
+    arena mem(256u64) {
+        let hs: MutSlice<u8> = mem.alloc_slice::<u8>(128u64);
+        // EncryptedExtensions (6 bytes), a Certificate of 20, CertificateVerify
+        // of 12, Finished of 36: a flight of 74 bytes.
+        let flight: Slice<u8> = "\x08\x00\x00\x02\x00\x00\x0b\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x08\x04\x03\x00\x04\x00\x00\x00\x00\x14\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        for i in 0..flight.len {
+            hs[i] = flight[i];
+        }
+        if flight.len != 74u64 { return 1u64; }
+        if flight_state(hs, flight.len) != 1i64 { return 2u64; }
+        // Anywhere before the end: more is needed.
+        if flight_state(hs, 0u64) != 0i64 || flight_state(hs, 3u64) != 0i64 || flight_state(hs, 6u64) != 0i64 { return 3u64; }
+        if flight_state(hs, 25u64) != 0i64 || flight_state(hs, 38u64) != 0i64 || flight_state(hs, 73u64) != 0i64 { return 4u64; }
+        // A byte after the Finished, and a message no buffer will hold.
+        hs[74u64] = 0u8;
+        if flight_state(hs, 75u64) != -1i64 { return 5u64; }
+        hs[0u64] = 8u8;
+        hs[1u64] = 0xFFu8;
+        if flight_state(hs, 74u64) != -1i64 { return 6u64; }
+    }
+    return 0u64;
+}
+
+// The key and nonce the stdlib's own TLS test uses, so that the two agree.
+const KEY32: Slice<u8> = b"\xc9\xaf\xa9\xd8\x45\xba\x75\x16\x6b\x5c\x21\x57\x67\xb1\xd6\x93\x4e\x50\xc3\xdb\x36\xe8\x9b\x12\x7b\x8a\x62\x2b\x12\x0f\x67\x21";
+const NONCE32: Slice<u8> = b"\xa6\xe3\xc5\x7d\xd0\x1a\xbe\x90\x08\x65\x38\x39\x83\x55\xdd\x4c\x3b\x17\xaa\x87\x33\x82\xb0\xf2\x4d\x61\x29\x49\x3d\x8a\xad\x60";
+
+@test
+fn test_the_hello_is_a_tls_client_hello() -> u64 effect(pure) {
+    arena mem(32768u64) {
+        let cert: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let pin: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let cert_len: u64 = crypto_tls13::x509_generate_self_signed_p256("words.example", KEY32, NONCE32, cert, 0u64);
+        crypto_sha256::sha256_oneshot(cert, 0u64, cert_len, pin, 0u64);
+        if cert_len < 200u64 { return 1u64; }
+        let cst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let sst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let crand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let srand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        for i in 0..96u64 {
+            crand[i] = ((i *% 37u64 +% 11u64) & 0xFFu64) as u8;
+            srand[i] = ((i *% 53u64 +% 29u64) & 0xFFu64) as u8;
+        }
+        // The record: a handshake record of version 0x0301 whose length says
+        // the same as the handshake header, with the name in the SNI and
+        // ALPN offering http/1.1 and nothing else.
+        let hello: MutSlice<u8> = mem.alloc_slice::<u8>(HELLO_BYTES);
+        let n: u64 = client_build_hello(cst, "words.example", crand, hello);
+        if n < 120u64 || n > 512u64 { return 2u64; }
+        if hello[0u64] != REC_HANDSHAKE || hello[1u64] != 3u8 || hello[2u64] != 1u8 { return 3u64; }
+        if (mem::load_u16_be(hello, 3u64) as u64) + REC_HDR != n { return 4u64; }
+        if hello[5u64] != crypto_tls13::TLS_HS_CLIENT_HELLO { return 5u64; }
+        if !contains(hello, n, 0u64, n, "\x08http/1.1") { return 6u64; }
+        if contains(hello, n, 0u64, n, "\x02h2") { return 60u64; }
+        if !contains(hello, n, 0u64, n, "words.example") { return 7u64; }
+        // The server takes it, and the client takes the server's answer; the
+        // pin is checked, and a wrong one fails.
+        let flight: MutSlice<u8> = mem.alloc_slice::<u8>(2048u64);
+        let fl: i64 = crypto_tls13::tls13_server_handle_client_hello(
+            sst, hello, REC_HDR, n - REC_HDR, cert, cert_len, KEY32, srand, flight, 0u64);
+        if fl < 400i64 { return 8u64; }
+        let sh_len: u64 = mem::load_u16_be(flight, 3u64) as u64;
+        if crypto_tls13::tls13_client_process_server_hello(cst, flight, REC_HDR, sh_len) != 0i64 { return 9u64; }
+        let enc_off: u64 = REC_HDR + sh_len + 6u64;
+        if enc_off + 5u64 > flight.len { return 9u64; }
+        let enc_plen: u64 = mem::load_u16_be(flight, enc_off + 3u64) as u64;
+        let pt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let hs: MutSlice<u8> = mem.alloc_slice::<u8>(HS_BYTES);
+        let rtype: MutSlice<u8> = mem.alloc_slice::<u8>(4u64);
+        let d: i64 = crypto_tls13::tls13_open_record(cst, flight, enc_off, enc_plen, pt, 0u64, rtype);
+        if d <= 0i64 || rtype[0u64] != REC_HANDSHAKE { return 10u64; }
+        if (d as u64) > pt.len { return 11u64; }
+        if flight_state(pt, d as u64) != 1i64 { return 12u64; }
+        mem::copy(hs, 0u64, pt, 0u64, d as u64);
+        let wrong: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        wrong[0u64] = pin[0u64] ^ 1u8;
+        for i in 1..32u64 {
+            wrong[i] = pin[i];
+        }
+        // A wrong pin fails the flight; the state has then to be built again.
+        if crypto_tls13::tls13_client_process_encrypted_flight(cst, hs, d as u64, true, wrong) != -25i64 { return 13u64; }
+        let cst2: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let sst2: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        for i in 0..96u64 {
+            crand[i] = ((i *% 37u64 +% 11u64) & 0xFFu64) as u8;
+            srand[i] = ((i *% 53u64 +% 29u64) & 0xFFu64) as u8;
+        }
+        let n2: u64 = client_build_hello(cst2, "words.example", crand, hello);
+        if n2 != n { return 14u64; }
+        let fl2: i64 = crypto_tls13::tls13_server_handle_client_hello(
+            sst2, hello, REC_HDR, n - REC_HDR, cert, cert_len, KEY32, srand, flight, 0u64);
+        if fl2 != fl { return 15u64; }
+        if crypto_tls13::tls13_client_process_server_hello(cst2, flight, REC_HDR, sh_len) != 0i64 { return 16u64; }
+        let d2: i64 = crypto_tls13::tls13_open_record(cst2, flight, enc_off, enc_plen, pt, 0u64, rtype);
+        if d2 != d { return 17u64; }
+        mem::copy(hs, 0u64, pt, 0u64, d as u64);
+        if crypto_tls13::tls13_client_process_encrypted_flight(cst2, hs, d as u64, true, pin) != 0i64 { return 18u64; }
+        // The client's Finished is the server's to check, and both export the same.
+        let fin: MutSlice<u8> = mem.alloc_slice::<u8>(128u64);
+        let fn_: i64 = crypto_tls13::tls13_client_build_finished(cst2, fin, 0u64);
+        if fn_ != 64i64 { return 19u64; }
+        let fpl: u64 = mem::load_u16_be(fin, 9u64) as u64;
+        let fd_: i64 = crypto_tls13::tls13_open_record(sst2, fin, 6u64, fpl, pt, 0u64, rtype);
+        if fd_ != 36i64 { return 20u64; }
+        if crypto_tls13::tls13_server_verify_client_finished(sst2, pt, 0u64, 36u64) != 0i64 { return 21u64; }
+        let cexp: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let sexp: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        crypto_tls13::tls13_export_keying_material(cst2, "EXPORTER-slipstream-v1", cexp, 0u64);
+        crypto_tls13::tls13_export_keying_material(sst2, "EXPORTER-slipstream-v1", sexp, 0u64);
+        if !crypto_sha256::ct_eq(cexp, 0u64, sexp, 0u64, 32u64) { return 22u64; }
+    }
+    return 0u64;
+}
+
+// ========================================================================= //
+// Tests over the virtual TCP
+// ========================================================================= //
+
+// Everything the server has read so far, in one piece: the virtual socket
+// hands over all there is.
+fn slurp(fd: i64, buf: MutSlice<u8>) -> u64 effect(io) {
+    let n: i64 = os::tcp_read(fd, buf, 0u64, buf.len);
+    if n <= 0i64 {
+        return 0u64;
+    }
+    return n as u64;
+}
+
+// The server's identity: a certificate for `words.example` and its pin.
+fn server_cert(cert: MutSlice<u8>, pin: MutSlice<u8>) -> u64 effect(pure) {
+    let cert_len: u64 = crypto_tls13::x509_generate_self_signed_p256("words.example", KEY32, NONCE32, cert, 0u64);
+    crypto_sha256::sha256_oneshot(cert, 0u64, cert_len, pin, 0u64);
+    return cert_len;
+}
+
+// A listener on the loopback, and its port: 0 when either failed.
+fn listen_loopback() -> u64 effect(io) {
+    let lfd: i64 = os::tcp_listen(b"\x7f\x00\x00\x01", 0u32, 4u32, false);
+    if lfd < 0i64 {
+        return 0u64;
+    }
+    let port: i64 = os::tcp_local_port(lfd);
+    if port <= 0i64 {
+        let _c: i64 = os::fd_close(lfd);
+        return 0u64;
+    }
+    return ((port as u64) << 32u64) | (lfd as u64);
+}
+
+// One client, as `fetch` sets it up: connected, with its epoll set, and its
+// hello sent. 0, or an error.
+fn client_start(st: MutSlice<u8>, rand96: MutSlice<u8>, rec: MutSlice<u8>, port: u32, ev: MutSlice<u32>, dat: MutSlice<u64>,
+    deadline: u64, fds: inout MutSlice<i64>) -> i64 effect(io)
+    requires(st.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(rand96.len >= 96u64)
+    requires(rec.len >= HELLO_BYTES)
+    requires(ev.len >= 1u64)
+    requires(dat.len >= 1u64)
+    requires(fds.len >= 2u64)
+{
+    let fd: i64 = os::tcp_connect(b"\x7f\x00\x00\x01", port, "", 0u32, 0u32);
+    if fd < 0i64 {
+        return fd;
+    }
+    let epfd: i64 = os::epoll_create();
+    if epfd < 0i64 {
+        let _c: i64 = os::fd_close(fd);
+        return epfd;
+    }
+    let ctl: i64 = os::epoll_ctl(epfd, os::EPOLL_CTL_ADD, fd, os::EPOLLIN, 0u64);
+    if ctl != 0i64 {
+        close_both(fd, epfd);
+        return ctl;
+    }
+    fds[0u64] = fd;
+    fds[1u64] = epfd;
+    let w: i64 = wait_ready(epfd, fd, os::EPOLLOUT, deadline, ev, dat);
+    if w <= 0i64 {
+        if w < 0i64 {
+            return w;
+        }
+        return E_TIMEOUT;
+    }
+    let g: i64 = os::getrandom(rand96, 96u64);
+    if g != 96i64 {
+        return E_UNEXPECTED;
+    }
+    let n: u64 = client_build_hello(st, "words.example", rand96, rec);
+    if n == 0u64 {
+        return E_TOO_LONG;
+    }
+    return send_all(fd, epfd, rec, 0u64, n, deadline, ev, dat);
+}
+
+// The server's side, up to its flight: the hello is read, answered, and the
+// flight written. 0, or an error.
+fn server_flight(sfd: i64, sst: MutSlice<u8>, srand: MutSlice<u8>, srec: MutSlice<u8>, flight: MutSlice<u8>, cert: Slice<u8>, cert_len: u64) -> i64 effect(io)
+    requires(sst.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(srand.len >= 96u64)
+    requires(srec.len >= REC_BYTES)
+    requires(flight.len >= 2048u64)
+{
+    let got: u64 = slurp(sfd, srec);
+    if got < REC_HDR + 4u64 {
+        return E_HELLO;
+    }
+    let ch_len: u64 = mem::load_u16_be(srec, 3u64) as u64;
+    if ch_len + REC_HDR != got {
+        return E_RECORD;
+    }
+    let fl: i64 = crypto_tls13::tls13_server_handle_client_hello(
+        sst, srec, REC_HDR, ch_len, cert, cert_len, KEY32, srand, flight, 0u64);
+    if fl < 400i64 {
+        return fl;
+    }
+    let w: i64 = os::tcp_write(sfd, flight, 0u64, fl as u64);
+    if w != fl {
+        return E_WRITE;
+    }
+    return 0i64;
+}
+
+// The server's side, after the client's Finished: the Finished is checked, and
+// the request that follows it is put at the front of `pt`; its length, or an
+// error.
+fn server_request(sfd: i64, sst: MutSlice<u8>, srec: MutSlice<u8>, pt: MutSlice<u8>, rtype: MutSlice<u8>) -> i64 effect(io)
+    requires(sst.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(srec.len >= REC_BYTES)
+    requires(pt.len >= REC_MAX)
+    requires(rtype.len >= 1u64)
+{
+    let got: u64 = slurp(sfd, srec);
+    // The dummy ChangeCipherSpec, then a record.
+    if got < 70u64 || srec[0u64] != REC_CCS {
+        return E_RECORD;
+    }
+    let fpl: u64 = mem::load_u16_be(srec, 9u64) as u64;
+    let roff: u64 = 6u64 + REC_HDR + fpl;
+    if roff + REC_HDR > got || roff + REC_HDR > srec.len {
+        return E_RECORD;
+    }
+    let d: i64 = crypto_tls13::tls13_open_record(sst, srec, 6u64, fpl, pt, 0u64, rtype);
+    if d != 36i64 || rtype[0u64] != REC_HANDSHAKE {
+        return -60i64;
+    }
+    let v: i64 = crypto_tls13::tls13_server_verify_client_finished(sst, pt, 0u64, 36u64);
+    if v != 0i64 {
+        return v;
+    }
+    let qpl: u64 = mem::load_u16_be(srec, roff + 3u64) as u64;
+    if roff + REC_HDR + qpl != got || REC_HDR + qpl > srec.len {
+        return E_RECORD;
+    }
+    let d2: i64 = crypto_tls13::tls13_open_record(sst, srec, roff, qpl, pt, 0u64, rtype);
+    if d2 <= 0i64 || rtype[0u64] != REC_APPDATA {
+        return -61i64;
+    }
+    return d2;
+}
+
+// One record of the server's, sealed and written.
+fn server_send(sfd: i64, sst: MutSlice<u8>, inner: u8, text: Slice<u8>, from: u64, to: u64, flight: MutSlice<u8>) -> i64 effect(io)
+    requires(sst.len >= crypto_tls13::TLS13_STATE_SIZE)
+    requires(flight.len >= REC_BYTES)
+    requires(from <= to)
+    requires(to <= text.len)
+{
+    if to - from > REC_MAX {
+        return E_TOO_LONG;
+    }
+    let m: i64 = crypto_tls13::tls13_seal_record(sst, inner, text, from, to - from, flight, 0u64);
+    if m < 0i64 {
+        return m;
+    }
+    let w: i64 = os::tcp_write(sfd, flight, 0u64, m as u64);
+    if w != m {
+        return E_WRITE;
+    }
+    return 0i64;
+}
+
+const WORDS_BODY: Slice<u8> = "ABOUT\nABOVE\nCRANE\nSLATE\nTRACE\n";
+const WORDS_HEAD: Slice<u8> = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 30\r\n\r\n";
+
+// The whole exchange, client and server in one thread: the client connects
+// and sends its hello; the server answers; the client takes the flight and
+// asks; the server answers in records cut where it likes, with a ticket in
+// between; the client gets the file.
+@test
+fn test_a_fetch_over_the_virtual_tcp() -> u64 effect(io) {
+    arena mem(131072u64) {
+        let cert: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let pin: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let cert_len: u64 = server_cert(cert, pin);
+        // The client's.
+        let cst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let crand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let crec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let cpt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let chs: MutSlice<u8> = mem.alloc_slice::<u8>(HS_BYTES);
+        let creq: MutSlice<u8> = mem.alloc_slice::<u8>(REQ_BYTES);
+        let ev: MutSlice<u32> = mem.alloc_slice::<u32>(1u64);
+        let dat: MutSlice<u64> = mem.alloc_slice::<u64>(1u64);
+        let rtype: MutSlice<u8> = mem.alloc_slice::<u8>(4u64);
+        let body: MutSlice<u8> = mem.alloc_slice::<u8>(1024u64);
+        let fds: MutSlice<i64> = mem.alloc_slice::<i64>(2u64);
+        // The server's.
+        let sst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let srand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let srec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let spt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let flight: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let peer: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        for i in 0..96u64 {
+            crand[i] = ((i *% 37u64 +% 11u64) & 0xFFu64) as u8;
+            srand[i] = ((i *% 53u64 +% 29u64) & 0xFFu64) as u8;
+        }
+        let lp: u64 = listen_loopback();
+        if lp == 0u64 { return 1u64; }
+        let lfd: i64 = (lp & 0xFFFFFFFFu64) as i64;
+        let port: u32 = (lp >> 32u64) as u32;
+        let deadline: u64 = os::monotonic_ms() +% 10000u64;
+
+        // 1. The client connects and sends its hello.
+        let s: i64 = client_start(cst, crand, crec, port, ev, dat, deadline, fds);
+        if s != 0i64 { return 1000u64 +% (0i64 -% s) as u64; }
+        let fd: i64 = fds[0u64];
+        let epfd: i64 = fds[1u64];
+        // 2. The server answers with its flight.
+        let sfd: i64 = os::tcp_accept(lfd, peer);
+        if sfd < 0i64 { close_both(fd, epfd); return 2u64; }
+        let f: i64 = server_flight(sfd, sst, srand, srec, flight, cert, cert_len);
+        if f != 0i64 { close_both(fd, epfd); return 2000u64 +% (0i64 -% f) as u64; }
+        // 3. The client takes the flight, then sends its Finished and the request.
+        let h: i64 = client_handshake(cst, fd, epfd, pin, crec, cpt, chs, deadline, ev, dat, rtype);
+        if h != 0i64 { close_both(fd, epfd); return 3000u64 +% (0i64 -% h) as u64; }
+        let q: i64 = client_request(cst, fd, epfd, "words.example", "/list.txt", creq, crec, deadline, ev, dat);
+        if q != 0i64 { close_both(fd, epfd); return 4000u64 +% (0i64 -% q) as u64; }
+        // 4. The server reads them.
+        let d2: i64 = server_request(sfd, sst, srec, spt, rtype);
+        if d2 <= 0i64 || d2 > (spt.len as i64) { close_both(fd, epfd); return 5000u64 +% (0i64 -% d2) as u64; }
+        let want: Slice<u8> = "GET /list.txt HTTP/1.1\r\nHost: words.example\r\nUser-Agent: raisin-wordguess\r\nAccept: text/plain\r\nConnection: close\r\n\r\n";
+        if !same_bytes(spt, d2 as u64, 0u64, d2 as u64, want) { close_both(fd, epfd); return 6u64; }
+        // 5. The server answers: the head cut inside a header line, a ticket
+        //    in between, then the body.
+        let m1: i64 = server_send(sfd, sst, REC_APPDATA, WORDS_HEAD, 0u64, 30u64, flight);
+        let m2: i64 = server_send(sfd, sst, REC_HANDSHAKE, "\x04\x00\x00\x04\x00\x00\x00\x00", 0u64, 8u64, flight);
+        let m3: i64 = server_send(sfd, sst, REC_APPDATA, WORDS_HEAD, 30u64, WORDS_HEAD.len, flight);
+        let m4: i64 = server_send(sfd, sst, REC_APPDATA, WORDS_BODY, 0u64, WORDS_BODY.len, flight);
+        let m5: i64 = server_send(sfd, sst, REC_ALERT, "\x01\x00", 0u64, 2u64, flight);
+        if m1 != 0i64 || m2 != 0i64 || m3 != 0i64 || m4 != 0i64 || m5 != 0i64 { close_both(fd, epfd); return 7u64; }
+        // 6. The client reads the response.
+        let bl: i64 = client_response(cst, fd, epfd, body, crec, cpt, deadline, ev, dat, rtype);
+        close_both(fd, epfd);
+        if bl != 30i64 { return 6000u64 +% (0i64 -% bl) as u64; }
+        if !same_bytes(body, 30u64, 0u64, 30u64, WORDS_BODY) { return 8u64; }
+    }
+    return 0u64;
+}
+
+// Without a Content-Length, the body ends where the server closes: a
+// close_notify after the last record, which is read as the end.
+@test
+fn test_a_fetch_that_ends_with_a_close() -> u64 effect(io) {
+    arena mem(131072u64) {
+        let cert: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let pin: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let cert_len: u64 = server_cert(cert, pin);
+        let cst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let crand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let crec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let cpt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let chs: MutSlice<u8> = mem.alloc_slice::<u8>(HS_BYTES);
+        let creq: MutSlice<u8> = mem.alloc_slice::<u8>(REQ_BYTES);
+        let ev: MutSlice<u32> = mem.alloc_slice::<u32>(1u64);
+        let dat: MutSlice<u64> = mem.alloc_slice::<u64>(1u64);
+        let rtype: MutSlice<u8> = mem.alloc_slice::<u8>(4u64);
+        let body: MutSlice<u8> = mem.alloc_slice::<u8>(1024u64);
+        let fds: MutSlice<i64> = mem.alloc_slice::<i64>(2u64);
+        let sst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let srand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let srec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let spt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let flight: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let peer: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        for i in 0..96u64 {
+            crand[i] = ((i *% 37u64 +% 11u64) & 0xFFu64) as u8;
+            srand[i] = ((i *% 53u64 +% 29u64) & 0xFFu64) as u8;
+        }
+        let lp: u64 = listen_loopback();
+        if lp == 0u64 { return 1u64; }
+        let lfd: i64 = (lp & 0xFFFFFFFFu64) as i64;
+        let port: u32 = (lp >> 32u64) as u32;
+        let deadline: u64 = os::monotonic_ms() +% 10000u64;
+        let s: i64 = client_start(cst, crand, crec, port, ev, dat, deadline, fds);
+        if s != 0i64 { return 1000u64 +% (0i64 -% s) as u64; }
+        let fd: i64 = fds[0u64];
+        let epfd: i64 = fds[1u64];
+        let sfd: i64 = os::tcp_accept(lfd, peer);
+        if sfd < 0i64 { close_both(fd, epfd); return 2u64; }
+        let f: i64 = server_flight(sfd, sst, srand, srec, flight, cert, cert_len);
+        if f != 0i64 { close_both(fd, epfd); return 2000u64 +% (0i64 -% f) as u64; }
+        let h: i64 = client_handshake(cst, fd, epfd, pin, crec, cpt, chs, deadline, ev, dat, rtype);
+        if h != 0i64 { close_both(fd, epfd); return 3000u64 +% (0i64 -% h) as u64; }
+        let q2: i64 = client_request(cst, fd, epfd, "words.example", "/list.txt", creq, crec, deadline, ev, dat);
+        if q2 != 0i64 { close_both(fd, epfd); return 4000u64 +% (0i64 -% q2) as u64; }
+        let d2: i64 = server_request(sfd, sst, srec, spt, rtype);
+        if d2 <= 0i64 { close_both(fd, epfd); return 5000u64 +% (0i64 -% d2) as u64; }
+        // The response: no Content-Length, in one record, then close_notify.
+        let resp: Slice<u8> = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nABOUT\nABOVE\n";
+        let m1: i64 = server_send(sfd, sst, REC_APPDATA, resp, 0u64, resp.len, flight);
+        let m2: i64 = server_send(sfd, sst, REC_ALERT, "\x01\x00", 0u64, 2u64, flight);
+        if m1 != 0i64 || m2 != 0i64 { close_both(fd, epfd); return 7u64; }
+        let bl: i64 = client_response(cst, fd, epfd, body, crec, cpt, deadline, ev, dat, rtype);
+        close_both(fd, epfd);
+        if bl != 12i64 { return 6000u64 +% (0i64 -% bl) as u64; }
+        if !same_bytes(body, 12u64, 0u64, 12u64, "ABOUT\nABOVE\n") { return 8u64; }
+    }
+    return 0u64;
+}
+
+// What comes back when it goes wrong: a wrong pin, a server that says nothing
+// (the deadline passes), one that closes before the ServerHello, and a port
+// with nobody listening.
+@test
+fn test_what_a_broken_fetch_says() -> u64 effect(io) {
+    arena mem(131072u64) {
+        let cert: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let pin: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let cert_len: u64 = server_cert(cert, pin);
+        let cst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let crand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let crec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let cpt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let chs: MutSlice<u8> = mem.alloc_slice::<u8>(HS_BYTES);
+        let ev: MutSlice<u32> = mem.alloc_slice::<u32>(1u64);
+        let dat: MutSlice<u64> = mem.alloc_slice::<u64>(1u64);
+        let rtype: MutSlice<u8> = mem.alloc_slice::<u8>(4u64);
+        let fds: MutSlice<i64> = mem.alloc_slice::<i64>(2u64);
+        let sst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let srand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let srec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let flight: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let peer: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        for i in 0..96u64 {
+            crand[i] = ((i *% 37u64 +% 11u64) & 0xFFu64) as u8;
+            srand[i] = ((i *% 53u64 +% 29u64) & 0xFFu64) as u8;
+        }
+        // A wrong pin: the stdlib's -25.
+        let lp: u64 = listen_loopback();
+        if lp == 0u64 { return 1u64; }
+        let lfd: i64 = (lp & 0xFFFFFFFFu64) as i64;
+        let port: u32 = (lp >> 32u64) as u32;
+        let deadline: u64 = os::monotonic_ms() +% 1000u64;
+        let s: i64 = client_start(cst, crand, crec, port, ev, dat, deadline, fds);
+        if s != 0i64 { return 1000u64 +% (0i64 -% s) as u64; }
+        let fd: i64 = fds[0u64];
+        let epfd: i64 = fds[1u64];
+        let sfd: i64 = os::tcp_accept(lfd, peer);
+        if sfd < 0i64 { close_both(fd, epfd); return 2u64; }
+        pin[0u64] = pin[0u64] ^ 1u8;
+        let f: i64 = server_flight(sfd, sst, srand, srec, flight, cert, cert_len);
+        if f != 0i64 { close_both(fd, epfd); return 3u64; }
+        let h: i64 = client_handshake(cst, fd, epfd, pin, crec, cpt, chs, deadline, ev, dat, rtype);
+        close_both(fd, epfd);
+        if h != -25i64 { return 2000u64 +% (0i64 -% h) as u64; }
+        // A server that says nothing: the deadline passes (and the virtual
+        // clock moves with it, so each one after gets a new deadline).
+        let lp2: u64 = listen_loopback();
+        if lp2 == 0u64 { return 4u64; }
+        let lfd2: i64 = (lp2 & 0xFFFFFFFFu64) as i64;
+        let soon: u64 = os::monotonic_ms() +% 1000u64;
+        let s2: i64 = client_start(cst, crand, crec, (lp2 >> 32u64) as u32, ev, dat, soon, fds);
+        if s2 != 0i64 { return 3000u64 +% (0i64 -% s2) as u64; }
+        let sfd2: i64 = os::tcp_accept(lfd2, peer);
+        if sfd2 < 0i64 { close_both(fds[0u64], fds[1u64]); return 5u64; }
+        let h2: i64 = client_handshake(cst, fds[0u64], fds[1u64], pin, crec, cpt, chs, soon, ev, dat, rtype);
+        close_both(fds[0u64], fds[1u64]);
+        if h2 != E_TIMEOUT { return 4000u64 +% (0i64 -% h2) as u64; }
+        // A server that closes before the ServerHello.
+        let lp3: u64 = listen_loopback();
+        if lp3 == 0u64 { return 6u64; }
+        let later: u64 = os::monotonic_ms() +% 1000u64;
+        let s3: i64 = client_start(cst, crand, crec, (lp3 >> 32u64) as u32, ev, dat, later, fds);
+        if s3 != 0i64 { return 5000u64 +% (0i64 -% s3) as u64; }
+        let sfd3: i64 = os::tcp_accept((lp3 & 0xFFFFFFFFu64) as i64, peer);
+        if sfd3 < 0i64 { close_both(fds[0u64], fds[1u64]); return 7u64; }
+        let _sh: i64 = os::tcp_shutdown_wr(sfd3);
+        let h3: i64 = client_handshake(cst, fds[0u64], fds[1u64], pin, crec, cpt, chs, later, ev, dat, rtype);
+        close_both(fds[0u64], fds[1u64]);
+        if h3 != E_HELLO { return 6000u64 +% (0i64 -% h3) as u64; }
+        // Nobody listening: the socket's own refusal. RefEval's virtual TCP refuses
+        // in the connect itself. Natively the refusal can arrive a moment after the
+        // socket was handed out as still connecting (seen at O0 under Rosetta),
+        // so that case waits for the socket and reads the error off it.
+        let refused: i64 = os::tcp_connect(b"\x7f\x00\x00\x01", 1u32, "", 0u32, 0u32);
+        if refused >= 0i64 {
+            let epfd4: i64 = os::epoll_create();
+            if epfd4 < 0i64 {
+                let _c: i64 = os::fd_close(refused);
+                return 7100u64;
+            }
+            let ctl4: i64 = os::epoll_ctl(epfd4, os::EPOLL_CTL_ADD, refused, os::EPOLLOUT, 0u64);
+            if ctl4 != 0i64 {
+                close_both(refused, epfd4);
+                return 7100u64;
+            }
+            let w4: i64 = wait_ready(epfd4, refused, os::EPOLLOUT, os::monotonic_ms() +% 1000u64, ev, dat);
+            let err4: i64 = os::tcp_get_error(refused);
+            close_both(refused, epfd4);
+            if w4 <= 0i64 || err4 != 111i64 {
+                return 7000u64 +% (0i64 -% err4) as u64;
+            }
+        } else if refused != -111i64 {
+            return 7000u64 +% (0i64 -% refused) as u64;
+        }
+    }
+    return 0u64;
+}
+
+// A status other than 200 comes back as `STATUS_BASE - status`, and a chunked
+// body as E_CHUNKED.
+@test
+fn test_a_fetch_that_is_refused_by_the_server() -> u64 effect(io) {
+    arena mem(131072u64) {
+        let cert: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let pin: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        let cert_len: u64 = server_cert(cert, pin);
+        let cst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let crand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let crec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let cpt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let chs: MutSlice<u8> = mem.alloc_slice::<u8>(HS_BYTES);
+        let creq: MutSlice<u8> = mem.alloc_slice::<u8>(REQ_BYTES);
+        let ev: MutSlice<u32> = mem.alloc_slice::<u32>(1u64);
+        let dat: MutSlice<u64> = mem.alloc_slice::<u64>(1u64);
+        let rtype: MutSlice<u8> = mem.alloc_slice::<u8>(4u64);
+        let body: MutSlice<u8> = mem.alloc_slice::<u8>(1024u64);
+        let fds: MutSlice<i64> = mem.alloc_slice::<i64>(2u64);
+        let sst: MutSlice<u8> = mem.alloc_slice::<u8>(crypto_tls13::TLS13_STATE_SIZE);
+        let srand: MutSlice<u8> = mem.alloc_slice::<u8>(96u64);
+        let srec: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let spt: MutSlice<u8> = mem.alloc_slice::<u8>(REC_MAX);
+        let flight: MutSlice<u8> = mem.alloc_slice::<u8>(REC_BYTES);
+        let peer: MutSlice<u8> = mem.alloc_slice::<u8>(32u64);
+        for i in 0..96u64 {
+            crand[i] = ((i *% 37u64 +% 11u64) & 0xFFu64) as u8;
+            srand[i] = ((i *% 53u64 +% 29u64) & 0xFFu64) as u8;
+        }
+        let lp: u64 = listen_loopback();
+        if lp == 0u64 { return 1u64; }
+        let lfd: i64 = (lp & 0xFFFFFFFFu64) as i64;
+        let port: u32 = (lp >> 32u64) as u32;
+        let deadline: u64 = os::monotonic_ms() +% 10000u64;
+        let s: i64 = client_start(cst, crand, crec, port, ev, dat, deadline, fds);
+        if s != 0i64 { return 1000u64 +% (0i64 -% s) as u64; }
+        let fd: i64 = fds[0u64];
+        let epfd: i64 = fds[1u64];
+        let sfd: i64 = os::tcp_accept(lfd, peer);
+        if sfd < 0i64 { close_both(fd, epfd); return 2u64; }
+        let f: i64 = server_flight(sfd, sst, srand, srec, flight, cert, cert_len);
+        if f != 0i64 { close_both(fd, epfd); return 2000u64 +% (0i64 -% f) as u64; }
+        let h: i64 = client_handshake(cst, fd, epfd, pin, crec, cpt, chs, deadline, ev, dat, rtype);
+        if h != 0i64 { close_both(fd, epfd); return 3000u64 +% (0i64 -% h) as u64; }
+        let q: i64 = client_request(cst, fd, epfd, "words.example", "/nope.txt", creq, crec, deadline, ev, dat);
+        if q != 0i64 { close_both(fd, epfd); return 4000u64 +% (0i64 -% q) as u64; }
+        let d2: i64 = server_request(sfd, sst, srec, spt, rtype);
+        if d2 <= 0i64 { close_both(fd, epfd); return 5000u64 +% (0i64 -% d2) as u64; }
+        // 404, with an empty body the length of which is said.
+        let notfound: Slice<u8> = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let m1: i64 = server_send(sfd, sst, REC_APPDATA, notfound, 0u64, notfound.len, flight);
+        if m1 != 0i64 { close_both(fd, epfd); return 7u64; }
+        let bl: i64 = client_response(cst, fd, epfd, body, crec, cpt, deadline, ev, dat, rtype);
+        close_both(fd, epfd);
+        if bl != STATUS_BASE -% 404i64 { return 6000u64 +% (0i64 -% bl) as u64; }
+        if status_of(bl) != 404u64 { return 8u64; }
+    }
+    return 0u64;
+}
